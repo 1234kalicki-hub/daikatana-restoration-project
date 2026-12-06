@@ -108,7 +108,6 @@ jobs:
           typedef void *HANDLE, *HWND, *HINSTANCE, *HMODULE, *HDC, *HGLRC, *LPVOID, *PVOID;
           typedef char *LPSTR;
           typedef const char *LPCSTR;
-          typedef int64_t __int64;
           typedef uint64_t UINT64;
           typedef int64_t INT64;
           #ifndef TRUE
@@ -1026,6 +1025,8 @@ jobs:
           status=${PIPESTATUS[0]}
           echo "=========== KEY ERRORS (short) ==========="
           grep -nE "error:|fatal error:|undefined reference|undefined symbol|CMake Error|FAILED:" build.log | cut -c1-200 | head -40
+          echo "=========== dk_buffer.h 176-190 ==========="
+          sed -n '176,190p' deps/daikatana/user/dk_buffer.h | cut -c1-150
           exit $status
 
       - name: Upload build log
