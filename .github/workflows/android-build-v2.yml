@@ -1,0 +1,184 @@
+name: Android Build (Daikatana Restoration Project)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: "17"
+          distribution: "temurin"
+
+      - name: Setup Android SDK & NDK 26.1
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-34 build-tools;34.0.0 ndk;26.1.10909125 cmake;3.22.1"
+
+      - name: Apply Compatibility Patches for 64-bit Android & Clang 17
+        run: |
+          python3 - << 'EOF'
+          import glob
+          import os
+          import re
+
+          win_h = "app/jni/compat/windows.h"
+          if os.path.exists(win_h):
+              with open(win_h, "r", encoding="utf-8", errors="ignore") as f:
+                  content = f.read()
+
+              content = re.sub(
+                  r"static inline LONG InterlockedIncrement\(volatile LONG\*\s*Addend\)\s*\{[^}]*\}",
+                  "static inline LONG InterlockedIncrement(volatile LONG* Addend) { return __sync_add_and_fetch(Addend, 1); }\n"
+                  "static inline long InterlockedIncrement(volatile long* Addend) { return __sync_add_and_fetch(Addend, 1); }",
+                  content,
+              )
+
+              content = re.sub(
+                  r"typedef union _LARGE_INTEGER\s*\{.*?\}\s*LARGE_INTEGER,\s*\*PLARGE_INTEGER;",
+                  "typedef union _LARGE_INTEGER {\n"
+                  "    struct {\n"
+                  "        DWORD LowPart;\n"
+                  "        LONG HighPart;\n"
+                  "    };\n"
+                  "    struct {\n"
+                  "        DWORD LowPart;\n"
+                  "        LONG HighPart;\n"
+                  "    } u;\n"
+                  "    long long QuadPart;\n"
+                  "} LARGE_INTEGER, *PLARGE_INTEGER;",
+                  content,
+                  flags=re.DOTALL,
+              )
+
+              extra_defs = (
+                  "\n#ifndef MessageBeep\n"
+                  "#define MessageBeep(x) ((void)0)\n"
+                  "#endif\n"
+                  "#ifndef _CRT_ERROR\n"
+                  "#define _CRT_ERROR 2\n"
+                  "#endif\n"
+                  "#ifndef _RPTF1\n"
+                  "#define _RPTF1(rptno, msg, arg1) ((void)0)\n"
+                  "#endif\n"
+                  "#ifndef IONSTORM_DLL_INTERFACE_VERSION\n"
+                  "#define IONSTORM_DLL_INTERFACE_VERSION sizeof(void*)\n"
+                  "#endif\n"
+                  "#ifndef QDLL_VERSION\n"
+                  "#define QDLL_VERSION 0\n"
+                  "#define QDLL_QUERY 1\n"
+                  "#define QDLL_DESCRIPTION 2\n"
+                  "#define QDLL_SERVER_INIT 3\n"
+                  "#define QDLL_SERVER_KILL 4\n"
+                  "#define QDLL_SERVER_LOAD 5\n"
+                  "#define QDLL_LEVEL_LOAD 6\n"
+                  "#define QDLL_LEVEL_EXIT 7\n"
+                  "#endif\n"
+              )
+              if "QDLL_VERSION" not in content:
+                  content += extra_defs
+
+              with open(win_h, "w", encoding="utf-8") as f:
+                  f.write(content)
+
+          mp_cpp = "app/jni/daikatana/base/dk_/dk_menu_multiplayer.cpp"
+          if os.path.exists(mp_cpp):
+              with open(mp_cpp, "r", encoding="utf-8", errors="ignore") as f:
+                  mp_content = f.read()
+              mp_content = re.sub(
+                  r"#define\s+FLAG_RADIO_FUNC\(radio,func\)\s+do\s*\{\s*if\s*\(flag_control_array\.ControlVisible\(&radio\)\)\s*\{\s*radio\.func;\s*\}\s*\}\s*while\(0\)",
+                  "#define FLAG_RADIO_FUNC(radio,func) (flag_control_array.ControlVisible(&radio) ? (radio.func) : false)",
+                  mp_content,
+              )
+              with open(mp_cpp, "w", encoding="utf-8") as f:
+                  f.write(mp_content)
+
+          target_files = glob.glob("app/jni/daikatana/**/*.h", recursive=True) + glob.glob(
+              "app/jni/daikatana/**/*.cpp", recursive=True
+          )
+          fns = [
+              "CM_BoxTrace",
+              "CL_ClipMoveToEntities",
+              "CM_PointLeafnum",
+              "P_MomentumPush",
+              "throw_debris",
+              "CL_GenerateComplexParticle2",
+              "SV_Multicast",
+              "SV_TraceLine",
+              "SV_TraceBox",
+              "PF_WritePos",
+              "PF_WriteDir",
+              "PM_TraceLine",
+              "PM_TraceBox",
+              "com_Damage",
+              "SetOrigin2",
+              "TraceLine",
+          ]
+          for path in target_files:
+              with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                  txt = f.read()
+              orig = txt
+
+              if path.endswith("dk_point.h"):
+                  txt = txt.replace(
+                      "__inline void CVector::Multiply( float scale )",
+                      "__inline void CVector::Multiply( float scale ) const { const_cast<CVector*>(this)->MultiplyMut(scale); }\n"
+                      "__inline void CVector::MultiplyMut( float scale )",
+                  )
+                  txt = txt.replace(
+                      "void Multiply( float scale );",
+                      "void Multiply( float scale ) const;\n    void MultiplyMut( float scale );",
+                  )
+
+              txt = txt.replace("FindRegisteredWeapon(char *", "FindRegisteredWeapon(const char *")
+              txt = txt.replace("FindRegisteredWeapon( char *", "FindRegisteredWeapon( const char *")
+
+              for fn in fns:
+                  for _ in range(4):
+                      txt = re.sub(
+                          rf"({fn}\s*\([^)]*?)(?<!const\s)\bCVector\s*&",
+                          r"\1const CVector &",
+                          txt,
+                      )
+
+              for _ in range(4):
+                  txt = re.sub(
+                      r"(\(\s*\*\s*(?:TraceLine|TraceLine_q2|TraceBox|TraceBox_q2|MultiCast|multicast|WritePosition|WriteDir|Damage|SetOrigin2)\s*\)\s*\([^)]*?)(?<!const\s)\bCVector\s*&",
+                      r"\1const CVector &",
+                      txt,
+                  )
+
+              if txt != orig:
+                  with open(path, "w", encoding="utf-8") as f:
+                      f.write(txt)
+          EOF
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Build Android APK (Release arm64-v8a)
+        run: ./gradlew assembleRelease
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/26.1.10909125
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: daikatana-android-arm64-release
+          path: app/build/outputs/apk/release/*.apk
