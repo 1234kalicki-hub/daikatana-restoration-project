@@ -45,85 +45,51 @@ jobs:
 
               content = re.sub(
                   r"static inline LONG InterlockedIncrement\(volatile LONG\*\s*Addend\)\s*\{[^}]*\}",
-                  "static inline LONG InterlockedIncrement(volatile LONG* Addend) { return __sync_add_and_fetch(Addend, 1); }
-"
+                  "static inline LONG InterlockedIncrement(volatile LONG* Addend) { return __sync_add_and_fetch(Addend, 1); }\n"
                   "static inline long InterlockedIncrement(volatile long* Addend) { return __sync_add_and_fetch(Addend, 1); }",
                   content,
               )
 
               content = re.sub(
                   r"typedef union _LARGE_INTEGER\s*\{.*?\}\s*LARGE_INTEGER,\s*\*PLARGE_INTEGER;",
-                  "typedef union _LARGE_INTEGER {
-"
-                  "    struct {
-"
-                  "        DWORD LowPart;
-"
-                  "        LONG HighPart;
-"
-                  "    };
-"
-                  "    struct {
-"
-                  "        DWORD LowPart;
-"
-                  "        LONG HighPart;
-"
-                  "    } u;
-"
-                  "    long long QuadPart;
-"
+                  "typedef union _LARGE_INTEGER {\n"
+                  "    struct {\n"
+                  "        DWORD LowPart;\n"
+                  "        LONG HighPart;\n"
+                  "    };\n"
+                  "    struct {\n"
+                  "        DWORD LowPart;\n"
+                  "        LONG HighPart;\n"
+                  "    } u;\n"
+                  "    long long QuadPart;\n"
                   "} LARGE_INTEGER, *PLARGE_INTEGER;",
                   content,
                   flags=re.DOTALL,
               )
 
               extra_defs = (
-                  "
-#ifndef MessageBeep
-"
-                  "#define MessageBeep(x) ((void)0)
-"
-                  "#endif
-"
-                  "#ifndef _CRT_ERROR
-"
-                  "#define _CRT_ERROR 2
-"
-                  "#endif
-"
-                  "#ifndef _RPTF1
-"
-                  "#define _RPTF1(rptno, msg, arg1) ((void)0)
-"
-                  "#endif
-"
-                  "#ifndef IONSTORM_DLL_INTERFACE_VERSION
-"
-                  "#define IONSTORM_DLL_INTERFACE_VERSION sizeof(void*)
-"
-                  "#endif
-"
-                  "#ifndef QDLL_VERSION
-"
-                  "#define QDLL_VERSION 0
-"
-                  "#define QDLL_QUERY 1
-"
-                  "#define QDLL_DESCRIPTION 2
-"
-                  "#define QDLL_SERVER_INIT 3
-"
-                  "#define QDLL_SERVER_KILL 4
-"
-                  "#define QDLL_SERVER_LOAD 5
-"
-                  "#define QDLL_LEVEL_LOAD 6
-"
-                  "#define QDLL_LEVEL_EXIT 7
-"
-                  "#endif
-"
+                  "\n#ifndef MessageBeep\n"
+                  "#define MessageBeep(x) ((void)0)\n"
+                  "#endif\n"
+                  "#ifndef _CRT_ERROR\n"
+                  "#define _CRT_ERROR 2\n"
+                  "#endif\n"
+                  "#ifndef _RPTF1\n"
+                  "#define _RPTF1(rptno, msg, arg1) ((void)0)\n"
+                  "#endif\n"
+                  "#ifndef IONSTORM_DLL_INTERFACE_VERSION\n"
+                  "#define IONSTORM_DLL_INTERFACE_VERSION sizeof(void*)\n"
+                  "#endif\n"
+                  "#ifndef QDLL_VERSION\n"
+                  "#define QDLL_VERSION 0\n"
+                  "#define QDLL_QUERY 1\n"
+                  "#define QDLL_DESCRIPTION 2\n"
+                  "#define QDLL_SERVER_INIT 3\n"
+                  "#define QDLL_SERVER_KILL 4\n"
+                  "#define QDLL_SERVER_LOAD 5\n"
+                  "#define QDLL_LEVEL_LOAD 6\n"
+                  "#define QDLL_LEVEL_EXIT 7\n"
+                  "#endif\n"
               )
               if "QDLL_VERSION" not in content:
                   content += extra_defs
@@ -172,14 +138,12 @@ jobs:
               if path.endswith("dk_point.h"):
                   txt = txt.replace(
                       "__inline void CVector::Multiply( float scale )",
-                      "__inline void CVector::Multiply( float scale ) const { const_cast<CVector*>(this)->MultiplyMut(scale); }
-"
+                      "__inline void CVector::Multiply( float scale ) const { const_cast<CVector*>(this)->MultiplyMut(scale); }\n"
                       "__inline void CVector::MultiplyMut( float scale )",
                   )
                   txt = txt.replace(
                       "void Multiply( float scale );",
-                      "void Multiply( float scale ) const;
-    void MultiplyMut( float scale );",
+                      "void Multiply( float scale ) const;\n    void MultiplyMut( float scale );",
                   )
 
               txt = txt.replace("FindRegisteredWeapon(char *", "FindRegisteredWeapon(const char *")
@@ -188,15 +152,15 @@ jobs:
               for fn in fns:
                   for _ in range(4):
                       txt = re.sub(
-                          rf"({fn}\s*\([^)]*?)(?<!const\s)CVector\s*&",
-                          r"const CVector &",
+                          rf"({fn}\s*\([^)]*?)(?<!const\s)\bCVector\s*&",
+                          r"\1const CVector &",
                           txt,
                       )
 
               for _ in range(4):
                   txt = re.sub(
-                      r"(\(\s*\*\s*(?:TraceLine|TraceLine_q2|TraceBox|TraceBox_q2|MultiCast|multicast|WritePosition|WriteDir|Damage|SetOrigin2)\s*\)\s*\([^)]*?)(?<!const\s)CVector\s*&",
-                      r"const CVector &",
+                      r"(\(\s*\*\s*(?:TraceLine|TraceLine_q2|TraceBox|TraceBox_q2|MultiCast|multicast|WritePosition|WriteDir|Damage|SetOrigin2)\s*\)\s*\([^)]*?)(?<!const\s)\bCVector\s*&",
+                      r"\1const CVector &",
                       txt,
                   )
 
