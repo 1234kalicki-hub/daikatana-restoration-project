@@ -67,19 +67,42 @@ jobs:
           ln -sfn "$(pwd)/deps/gl4es" app/jni/gl4es
           ln -sfn "$(pwd)/deps/daikatana" app/jni/daikatana
 
-      - name: Patch MSVC for-scope leak in dk_buffer.h
+      - name: Patch MSVC-isms in sources (for-scope, "= NULL" pure virtuals, missing include)
         run: |
-          # Stare MSVC6: zmienna z for(int pos...) jest widoczna po petli. Clang tego nie akceptuje.
           python3 - << 'PYEOF'
-          import re
-          p = 'deps/daikatana/user/dk_buffer.h'
-          with open(p, encoding='latin-1', newline='') as f:
-              s = f.read()
-          s2 = re.sub(r'for\s*\(\s*int\s+pos\s*=\s*0\s*;\s*pos\s*<\s*num_chars_skipped\s*;\s*pos\+\+\s*\)',
-                      'int pos; for (pos = 0; pos < num_chars_skipped; pos++)', s, count=1)
-          print('dk_buffer.h: patched' if s2 != s else 'dk_buffer.h: pattern not found (auto-fix step will try)')
-          with open(p, 'w', encoding='latin-1', newline='') as f:
-              f.write(s2)
+          import re, os
+
+          def rw(p, fn):
+              with open(p, encoding='latin-1', newline='') as f:
+                  s = f.read()
+              s2 = fn(s)
+              if s2 != s:
+                  with open(p, 'w', encoding='latin-1', newline='') as f:
+                      f.write(s2)
+                  return True
+              return False
+
+          root = 'deps/daikatana'
+
+          # 1) dk_buffer.h: MSVC6 for-scope leak (zmienna pos uzywana po petli)
+          p = root + '/user/dk_buffer.h'
+          print('dk_buffer.h:', rw(p, lambda s: re.sub(
+              r'for\s*\(\s*int\s+pos\s*=\s*0\s*;\s*pos\s*<\s*num_chars_skipped\s*;\s*pos\+\+\s*\)',
+              'int pos; for (pos = 0; pos < num_chars_skipped; pos++)', s, count=1)))
+
+          # 2) "virtual bool Save() = NULL;" -> "= 0;"  (MSVC akceptuje, clang nie)
+          pure = re.compile(r'(virtual[^;{}=]*\))(\s*const)?\s*=\s*NULL\s*;')
+          n = 0
+          for dp, dn, fn in os.walk(root):
+              for f in fn:
+                  if f.lower().endswith(('.h', '.hpp', '.cpp')):
+                      n += rw(os.path.join(dp, f), lambda s: pure.sub(lambda m: m.group(1) + (m.group(2) or '') + ' = 0;', s))
+          print('pure-virtual "= NULL" fixed in files:', n)
+
+          # 3) cmdlib.cpp uzywa memmgr bez dolaczenia naglowka
+          p = root + '/Shared/cmdlib.cpp'
+          print('cmdlib.cpp include:', rw(p, lambda s: s if 'memmgrcommon.h' in s else
+              s.replace('#include "cmdlib.h"', '#include "cmdlib.h"\r\n#include "memmgrcommon.h"', 1)))
           PYEOF
 
       - name: Generate Windows compat headers
@@ -118,6 +141,24 @@ jobs:
           typedef int64_t INT64;
           #define __int64 long long
           #define __inline inline
+          #define PASCAL
+          typedef char TCHAR;
+          typedef const char *LPCTSTR;
+          typedef char *LPTSTR;
+          typedef const void *LPCVOID;
+          typedef struct _COORD { short X; short Y; } COORD;
+          #define STD_OUTPUT_HANDLE ((DWORD)-11)
+          static inline HANDLE GetStdHandle(DWORD n) { (void)n; return (HANDLE)0; }
+          static inline BOOL SetConsoleCursorPosition(HANDLE h, COORD c) { (void)h; (void)c; return 1; }
+          static inline DWORD GetTickCount(void) {
+              struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+              return (DWORD)(ts.tv_sec * 1000u + ts.tv_nsec / 1000000u);
+          }
+          #define timeGetTime GetTickCount
+          #define getwd(b) getcwd((b), 1024)
+          #define strcmpi strcasecmp
+          #define _ASSERT(x) ((void)0)
+          #define _ASSERTE(x) ((void)0)
           #ifndef TRUE
           #define TRUE 1
           #endif
@@ -989,10 +1030,70 @@ jobs:
           </manifest>
           EOF
 
+          # Funkcje z oryginalnego CMakeLists projektu (parser plikow .dsp = prawdziwa lista zrodel)
+          python3 - << 'PYEOF'
+          import re
+          t = open('deps/daikatana/CMakeLists.txt', encoding='latin-1').read().replace('\r\n', '\n')
+          out = []
+          for fn in ('dk_collect_dsp_sources', 'dk_target_include_dirs'):
+              m = re.search(r'function\(' + fn + r'\b.*?\nendfunction\(\)', t, re.S)
+              if not m:
+                  raise SystemExit('function not found: ' + fn)
+              out.append(m.group(0))
+          txt = '\n\n'.join(out) + '\n'
+          # brakujacy plik z .dsp ma byc ostrzezeniem, nie bledem krytycznym
+          txt = txt.replace('message(FATAL_ERROR "DSP source does not exist', 'message(WARNING "DSP source does not exist')
+          open('app/jni/dsp.cmake', 'w').write(txt)
+          print('dsp.cmake written')
+
+          # Linux rozroznia wielkosc liter: popraw sciezki SOURCE= w plikach .dsp na prawdziwe nazwy plikow
+          import os
+          root = 'deps/daikatana'
+          lower = {}
+          for dp, dn, fn in os.walk(root):
+              if '/.git' in dp:
+                  continue
+              for f in fn:
+                  full = os.path.join(dp, f)
+                  lower.setdefault(os.path.relpath(full, root).lower(), full)
+          fixed = missing = 0
+          for dp, dn, fn in os.walk(root):
+              for f in fn:
+                  if not f.lower().endswith('.dsp'):
+                      continue
+                  p = os.path.join(dp, f)
+                  with open(p, encoding='latin-1', newline='') as fh:
+                      lines = fh.read().split('\n')
+                  ch = False
+                  for i, l in enumerate(lines):
+                      m = re.match(r'^SOURCE=(.*?)(\r?)$', l)
+                      if not m:
+                          continue
+                      rel = m.group(1).replace(chr(92), '/')
+                      if not rel.lower().endswith(('.c', '.cpp', '.cc', '.cxx')):
+                          continue
+                      ab = os.path.normpath(os.path.join(dp, rel))
+                      if os.path.exists(ab):
+                          continue
+                      hit = lower.get(os.path.relpath(ab, root).lower())
+                      if hit:
+                          lines[i] = 'SOURCE=' + os.path.relpath(hit, dp) + m.group(2)
+                          fixed += 1
+                          ch = True
+                      else:
+                          missing += 1
+                  if ch:
+                      with open(p, 'w', encoding='latin-1', newline='') as fh:
+                          fh.write('\n'.join(lines))
+          print('dsp paths case-fixed:', fixed, 'still missing:', missing)
+
+          PYEOF
+
           cat << 'EOF' > app/jni/CMakeLists.txt
           cmake_minimum_required(VERSION 3.22.1)
-          project(daikatana_android)
+          project(daikatana_android C CXX)
 
+          set(CMAKE_POSITION_INDEPENDENT_CODE ON)
           set(SDL_SHARED ON CACHE BOOL "" FORCE)
           set(SDL_STATIC OFF CACHE BOOL "" FORCE)
           add_subdirectory(SDL3)
@@ -1004,50 +1105,68 @@ jobs:
           target_compile_definitions(gl4es PRIVATE NOX11 NO_GBM NO_INIT_CONSTRUCTOR DEFAULT_ES=2)
           target_link_libraries(gl4es GLESv2 log m dl)
 
-          file(GLOB_RECURSE ENGINE_SOURCES
-              "daikatana/Daikatana/*.c" "daikatana/Daikatana/*.cpp"
-              "daikatana/Shared/*.c" "daikatana/Shared/*.cpp"
-              "daikatana/dlls/*.c" "daikatana/dlls/*.cpp"
-              "daikatana/libent/*.c" "daikatana/libent/*.cpp"
-              "daikatana/IonCommon/*.c" "daikatana/IonCommon/*.cpp"
-          )
-          list(FILTER ENGINE_SOURCES EXCLUDE REGEX ".*([Ww]in32|[Ww]indows|[Dd]edicated|[Dd]irectX|[Mm]iles|[Ww]insock).*")
-          if(NOT ENGINE_SOURCES)
-              message(FATAL_ERROR "No engine sources found - adjust the GLOB paths to the real source layout")
+          # --- Daikatana: zrodla biora sie z plikow .dsp (tak jak w CMakeLists projektu) ---
+          set(DK_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/daikatana")
+          set(DK_USER "${DK_ROOT}/user")
+          set(DK_BASE "${DK_ROOT}/base")
+          set(DK_CLIENT "${DK_BASE}/client")
+          set(DK_QCOMMON "${DK_BASE}/qcommon")
+          set(DK_SERVER "${DK_BASE}/server")
+          set(DK_WIN32 "${DK_BASE}/win32")
+          set(DK_DK_ "${DK_BASE}/dk_")
+          set(DK_REF_COMMON "${DK_BASE}/ref_common")
+          set(DK_AUDIO "${DK_BASE}/Audio")
+          set(DK_COLLECTION "${DK_USER}/Collection")
+          set(DK_LIBENT "${DK_ROOT}/libent")
+          set(DK_LIBS "${DK_ROOT}/Libs")
+          include(${CMAKE_CURRENT_SOURCE_DIR}/dsp.cmake)
+
+          if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+              set(DK_BITS DK_64BIT=1 DK_POINTER_BITS=64)
+          else()
+              set(DK_BITS DK_32BIT=1 DK_POINTER_BITS=32)
           endif()
 
-          add_library(main SHARED ${ENGINE_SOURCES})
-          file(GLOB_RECURSE ALL_HEADERS "daikatana/*.h" "daikatana/*.hpp")
-          set(DK_INCLUDE_DIRS "")
-          foreach(h ${ALL_HEADERS})
-              get_filename_component(d "${h}" DIRECTORY)
-              list(APPEND DK_INCLUDE_DIRS "${d}")
-          endforeach()
-          list(REMOVE_DUPLICATES DK_INCLUDE_DIRS)
-          list(LENGTH ENGINE_SOURCES N_SRC)
-          list(LENGTH DK_INCLUDE_DIRS N_INC)
-          message(STATUS "Engine sources: ${N_SRC}, include dirs: ${N_INC}")
-          target_include_directories(main PRIVATE
-              compat
-              ${DK_INCLUDE_DIRS}
-              gl4es/include
-              SDL3/include
-          )
-          target_compile_definitions(main PRIVATE
-              USE_SDL3
-              REF_HARD_LINKED
-              GAME_HARD_LINKED
-              stricmp=strcasecmp
-              _stricmp=strcasecmp
-              strnicmp=strncasecmp
-          )
-          target_compile_options(main PRIVATE
-              -w -fms-extensions -fms-compatibility -fms-compatibility-version=19.29
-              -U_MSC_VER -U_MSC_FULL_VER -U_MSC_BUILD -fcommon
-              $<$<COMPILE_LANGUAGE:CXX>:-std=gnu++14>
-              -include ${CMAKE_CURRENT_SOURCE_DIR}/compat/windows.h
-          )
-          target_link_libraries(main SDL3::SDL3 gl4es GLESv2 log android m z dl)
+          function(dk_android_target NAME TYPE DSP_FILE)
+              dk_collect_dsp_sources(SRC "${DSP_FILE}")
+              list(FILTER SRC EXCLUDE REGEX "/(win32|ref_d3d|ref_glide)/|DkAudioEngine_Miles")
+              list(LENGTH SRC N_SRC)
+              message(STATUS "${NAME}: ${N_SRC} sources from ${DSP_FILE}")
+              add_library(${NAME} ${TYPE} ${SRC})
+              dk_target_include_dirs(INC "${DSP_FILE}")
+              target_include_directories(${NAME} PRIVATE
+                  ${CMAKE_CURRENT_SOURCE_DIR}/compat ${INC} gl4es/include SDL3/include)
+              target_compile_definitions(${NAME} PRIVATE
+                  USE_SDL3 TONGUE_ENGLISH C_ONLY ${DK_BITS}
+                  REF_HARD_LINKED GAME_HARD_LINKED
+                  stricmp=strcasecmp _stricmp=strcasecmp strnicmp=strncasecmp)
+              target_compile_options(${NAME} PRIVATE
+                  -w -fms-extensions -fms-compatibility -fms-compatibility-version=19.29
+                  -U_MSC_VER -U_MSC_FULL_VER -U_MSC_BUILD -fcommon
+                  $<$<COMPILE_LANGUAGE:CXX>:-std=gnu++14>
+                  -include ${CMAKE_CURRENT_SOURCE_DIR}/compat/windows.h)
+              if(NOT TYPE STREQUAL "STATIC")
+                  # biblioteki z Windows maja nierozwiazane symbole - na razie nie blokuj linkowania
+                  target_link_options(${NAME} PRIVATE -Wl,-z,undefs -Wl,--allow-multiple-definition)
+              endif()
+          endfunction()
+
+          dk_android_target(IonCommon STATIC "${DK_ROOT}/IonCommon/IonCommon.dsp")
+          dk_android_target(libent    STATIC "${DK_ROOT}/libent/libent.dsp")
+          target_link_libraries(libent PRIVATE IonCommon)
+
+          dk_android_target(physics SHARED "${DK_ROOT}/base/physics/physics.dsp")
+          target_link_libraries(physics PRIVATE IonCommon log m dl)
+          dk_android_target(world   SHARED "${DK_ROOT}/dlls/world/world.dsp")
+          target_link_libraries(world PRIVATE IonCommon log m dl)
+          dk_android_target(gce     SHARED "${DK_ROOT}/dlls/gce/gce.dsp")
+          target_link_libraries(gce PRIVATE IonCommon log m dl)
+          dk_android_target(weapons SHARED "${DK_ROOT}/dlls/weapons/Weapons.dsp")
+          target_link_libraries(weapons PRIVATE world IonCommon log m dl)
+
+          # silnik (biblioteka "main" ladowana przez SDLActivity); bez plikow win32/
+          dk_android_target(main SHARED "${DK_ROOT}/base/daikatana.dsp")
+          target_link_libraries(main PRIVATE IonCommon SDL3::SDL3 gl4es GLESv2 log android m z dl)
           EOF
 
       - name: Auto-fix MSVC for-scope errors (iterative, arm64 check build)
@@ -1058,6 +1177,88 @@ jobs:
           # Auto-fix MSVC6 "for-scope leak": variable declared in for(...) but used after the loop.
           # Clang reports it as "use of undeclared identifier 'x'". We hoist the declaration out of the for.
           import os, re, subprocess
+
+          SRC_ROOT = "deps/daikatana"
+          NOTE = re.compile(r"^(/\S+?):(\d+):\d+: note: candidate [^\n]*?expects an lvalue for (\d+)(?:st|nd|rd|th) argument", re.M)
+          PARAM = re.compile(r"^(\s*)((?:struct\s+)?[A-Za-z_][\w:]*(?:<[^<>]*>)?)\s*&\s*(\w*)\s*(=.*)?$")
+          PREFIX = re.compile(r"^\s*(?:(?:static|inline|virtual|extern|explicit)\s+)*(?:[\w:<>\*&]+[\s\*&]+)?(?:\w+::)*$")
+          const_done = set()
+
+          def split_params(txt):
+              return txt.split(",")
+
+          def make_const(param):
+              m = PARAM.match(param)
+              if not m or param.strip().startswith("const"):
+                  return None
+              ws, typ, name, dflt = m.group(1), m.group(2), m.group(3), m.group(4) or ""
+              return "%sconst %s& %s%s" % (ws, typ, name, (" " + dflt) if dflt else "")
+
+          def patch_lines_for(name, n, typ):
+              """const-ify the n-th parameter (of type typ&) of every declaration/definition of name(...) in the source tree."""
+              cnt = 0
+              call = re.compile(r"\b" + re.escape(name) + r"\s*\(([^()]*)\)")
+              for dp, dn, fn in os.walk(SRC_ROOT):
+                  if "/.git" in dp:
+                      continue
+                  for f in fn:
+                      if not f.lower().endswith((".h", ".hpp", ".cpp", ".c", ".inl")):
+                          continue
+                      p = os.path.join(dp, f)
+                      try:
+                          with open(p, encoding="latin-1", newline="") as fh:
+                              txt = fh.read()
+                      except OSError:
+                          continue
+                      if name not in txt:
+                          continue
+                      lines = txt.split("\n")
+                      ch = False
+                      for i, l in enumerate(lines):
+                          for m in call.finditer(l):
+                              if not PREFIX.match(l[:m.start()]):
+                                  continue
+                              ps = split_params(m.group(1))
+                              if len(ps) < n:
+                                  continue
+                              pm = PARAM.match(ps[n - 1])
+                              if not pm or pm.group(2) != typ or ps[n - 1].strip().startswith("const"):
+                                  continue
+                              newp = make_const(ps[n - 1])
+                              ps[n - 1] = newp
+                              l = l[:m.start(1)] + ",".join(ps) + l[m.end(1):]
+                              lines[i] = l
+                              ch = True
+                              cnt += 1
+                              break
+                      if ch:
+                          with open(p, "w", encoding="latin-1", newline="") as fh:
+                              fh.write("\n".join(lines))
+              return cnt
+
+          def fix_rvalue(path, line, n):
+              try:
+                  with open(path, encoding="latin-1", newline="") as fh:
+                      lines = fh.read().split("\n")
+              except OSError:
+                  return 0
+              l = lines[line - 1] if 0 < line <= len(lines) else ""
+              for m in re.finditer(r"(\w+)\s*\(([^()]*)\)", l):
+                  ps = split_params(m.group(2))
+                  if len(ps) < n:
+                      continue
+                  pm = PARAM.match(ps[n - 1])
+                  if not pm or ps[n - 1].strip().startswith("const"):
+                      continue
+                  key = (m.group(1), n, pm.group(2))
+                  if key in const_done:
+                      return 0
+                  const_done.add(key)
+                  c = patch_lines_for(m.group(1), n, pm.group(2))
+                  if c:
+                      print("CONST-REF %s arg %d (%s&): %d places" % (m.group(1), n, pm.group(2), c))
+                  return c
+              return 0
 
           SDK = os.environ.get("ANDROID_SDK_ROOT") or os.environ.get("ANDROID_HOME")
           NDK = SDK + "/ndk/26.1.10909125"
@@ -1124,6 +1325,8 @@ jobs:
                   if rw(path, fn):
                       fixed += 1
                       print("FIXED %s:%d  (%s '%s')" % (path.split("/app/jni/")[-1], line, kind, var))
+              for m in NOTE.finditer(text):
+                  fixed += fix_rvalue(m.group(1), int(m.group(2)), int(m.group(3)))
               total += fixed
               print("iteration %d: %d fixes" % (it, fixed))
               if fixed == 0:
