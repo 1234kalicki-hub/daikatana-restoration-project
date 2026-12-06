@@ -1,0 +1,918 @@
+name: Build Daikatana Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    env:
+      # Repo ze źródłami Daikatany (otwarte źródła wersji 1.2)
+      DK_REPO: atsb/daikatana-restoration-project
+      DK_BRANCH: main
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.5'
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: ''
+
+      - name: Install NDK and CMake
+        run: |
+          sdkmanager --install "ndk;26.1.10909125" "cmake;3.22.1" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Download Sources (Daikatana restoration, SDL3, GL4ES)
+        run: |
+          mkdir -p deps
+          git clone --depth 1 ${DK_BRANCH:+--branch $DK_BRANCH} "https://github.com/${DK_REPO}.git" deps/daikatana
+          git clone --depth 1 --branch release-3.2.8 https://github.com/libsdl-org/SDL.git deps/SDL3
+          git clone --depth 1 https://github.com/ptitSeb/gl4es.git deps/gl4es
+          echo "=== Daikatana source layout ==="
+          ls -la deps/daikatana
+          find deps/daikatana -maxdepth 2 -type d | head -80
+          echo "=== Project CMakeLists.txt ==="
+          head -150 deps/daikatana/CMakeLists.txt || true
+          echo "=== Source file count ==="
+          find deps/daikatana \( -name '*.c' -o -name '*.cpp' \) | wc -l
+
+      - name: Initialize Android Project Structure
+        run: |
+          mkdir -p app/src/main/java/com/daikatana/port
+          mkdir -p app/src/main/res/layout
+          mkdir -p app/src/main/res/values
+          mkdir -p app/src/main/res/drawable
+          mkdir -p app/jni
+
+          mkdir -p app/src/main/java/org/libsdl/app
+          cp -r deps/SDL3/android-project/app/src/main/java/org/libsdl/app/* app/src/main/java/org/libsdl/app/
+
+          ln -sfn "$(pwd)/deps/SDL3" app/jni/SDL3
+          ln -sfn "$(pwd)/deps/gl4es" app/jni/gl4es
+          ln -sfn "$(pwd)/deps/daikatana" app/jni/daikatana
+
+      - name: Generate Gradle Build Files
+        run: |
+          cat << 'EOF' > settings.gradle
+          include ':app'
+          EOF
+
+          cat << 'EOF' > build.gradle
+          buildscript {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+              dependencies {
+                  classpath 'com.android.tools.build:gradle:8.2.2'
+              }
+          }
+          allprojects {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/build.gradle
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.daikatana.port'
+              compileSdk 34
+              ndkVersion "26.1.10909125"
+
+              defaultConfig {
+                  applicationId "com.daikatana.port"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.3-android"
+                  externalNativeBuild {
+                      cmake {
+                          arguments "-DANDROID_STL=c++_shared", "-DCMAKE_BUILD_TYPE=Release"
+                          cFlags "-O3 -ffast-math -DANDROID -DUSE_SDL3"
+                          cppFlags "-O3 -ffast-math -DANDROID -DUSE_SDL3"
+                          abiFilters 'arm64-v8a', 'armeabi-v7a'
+                      }
+                  }
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                  }
+              }
+
+              externalNativeBuild {
+                  cmake {
+                      path "jni/CMakeLists.txt"
+                      version "3.22.1"
+                  }
+              }
+          }
+          EOF
+
+      - name: Generate Daikatana Theme & Launcher Layout
+        run: |
+          cat << 'EOF' > app/src/main/res/values/colors.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="dk_bg_dark">#0D0A09</color>
+              <color name="dk_panel_bg">#1A1412</color>
+              <color name="dk_crimson">#8B0000</color>
+              <color name="dk_blood_bright">#CC1100</color>
+              <color name="dk_gold">#D4AF37</color>
+              <color name="dk_steel">#8A929A</color>
+              <color name="dk_text_main">#E6DFD5</color>
+              <color name="dk_text_muted">#8C8278</color>
+          </resources>
+          EOF
+
+          cat << 'EOF' > app/src/main/res/drawable/dk_button_bg.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#241513"/>
+              <stroke android:width="2dp" android:color="@color/dk_gold"/>
+              <corners android:radius="2dp"/>
+          </shape>
+          EOF
+
+          cat << 'EOF' > app/src/main/res/drawable/dk_panel_border.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="@color/dk_panel_bg"/>
+              <stroke android:width="1dp" android:color="@color/dk_crimson"/>
+          </shape>
+          EOF
+
+          cat << 'EOF' > app/src/main/res/layout/activity_launcher.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="@color/dk_bg_dark"
+              android:padding="16dp">
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:orientation="vertical">
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="DAIKATANA 1.3"
+                      android:textColor="@color/dk_gold"
+                      android:textSize="30sp"
+                      android:textStyle="bold"
+                      android:fontFamily="serif"
+                      android:gravity="center"
+                      android:letterSpacing="0.15"
+                      android:paddingTop="8dp"/>
+
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="ANDROID PORT LAUNCHER"
+                      android:textColor="@color/dk_blood_bright"
+                      android:textSize="12sp"
+                      android:textStyle="bold"
+                      android:gravity="center"
+                      android:letterSpacing="0.2"
+                      android:paddingBottom="16dp"/>
+
+                  <!-- Data Path & Import -->
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:orientation="vertical"
+                      android:background="@drawable/dk_panel_border"
+                      android:padding="12dp"
+                      android:layout_marginBottom="12dp">
+
+                      <TextView
+                          android:id="@+id/tvPathStatus"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:textColor="@color/dk_text_main"
+                          android:textSize="12sp"
+                          android:layout_marginBottom="10dp"/>
+
+                      <Button
+                          android:id="@+id/btnImportFiles"
+                          android:layout_width="match_parent"
+                          android:layout_height="44dp"
+                          android:text="IMPORT GAME FILES (PAK / CFG)"
+                          android:textColor="@color/dk_gold"
+                          android:background="@drawable/dk_button_bg"/>
+                  </LinearLayout>
+
+                  <!-- Language & Performance Preset -->
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:orientation="vertical"
+                      android:background="@drawable/dk_panel_border"
+                      android:padding="12dp"
+                      android:layout_marginBottom="12dp">
+
+                      <TextView
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:text="LANGUAGE / JĘZYK"
+                          android:textColor="@color/dk_gold"
+                          android:textSize="13sp"
+                          android:textStyle="bold"/>
+
+                      <Spinner
+                          android:id="@+id/spinnerLang"
+                          android:layout_width="match_parent"
+                          android:layout_height="44dp"
+                          android:backgroundTint="@color/dk_gold"
+                          android:layout_marginBottom="10dp"/>
+
+                      <CheckBox
+                          android:id="@+id/cbLowEndMode"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:text="Low-End Device Optimization (Galaxy A21s / Mali-G52)"
+                          android:textColor="@color/dk_text_main"
+                          android:buttonTint="@color/dk_crimson"
+                          android:checked="true"/>
+
+                      <CheckBox
+                          android:id="@+id/cbTouchControls"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:text="Enable On-Screen Touch Overlay"
+                          android:textColor="@color/dk_text_main"
+                          android:buttonTint="@color/dk_crimson"
+                          android:checked="true"/>
+                  </LinearLayout>
+
+                  <!-- Command Line Args & CFG Editor -->
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:orientation="vertical"
+                      android:background="@drawable/dk_panel_border"
+                      android:padding="12dp"
+                      android:layout_marginBottom="16dp">
+
+                      <TextView
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:text="COMMAND LINE PARAMETERS"
+                          android:textColor="@color/dk_gold"
+                          android:textSize="13sp"
+                          android:textStyle="bold"/>
+
+                      <EditText
+                          android:id="@+id/etCmdArgs"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:hint="+set developer 1 +map e1m1a"
+                          android:textColor="@color/dk_text_main"
+                          android:textColorHint="@color/dk_text_muted"
+                          android:backgroundTint="@color/dk_crimson"
+                          android:textSize="14sp"
+                          android:layout_marginBottom="12dp"/>
+
+                      <TextView
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:text="AUTOEXEC.CFG EDITOR"
+                          android:textColor="@color/dk_gold"
+                          android:textSize="13sp"
+                          android:textStyle="bold"/>
+
+                      <EditText
+                          android:id="@+id/etCfgEditor"
+                          android:layout_width="match_parent"
+                          android:layout_height="150dp"
+                          android:gravity="top|start"
+                          android:inputType="textMultiLine|textNoSuggestions"
+                          android:fontFamily="monospace"
+                          android:textSize="12sp"
+                          android:textColor="@color/dk_text_main"
+                          android:background="#080605"
+                          android:padding="8dp"
+                          android:layout_marginTop="6dp"
+                          android:layout_marginBottom="8dp"/>
+
+                      <Button
+                          android:id="@+id/btnSaveCfg"
+                          android:layout_width="match_parent"
+                          android:layout_height="42dp"
+                          android:text="SAVE CONFIG"
+                          android:textColor="@color/dk_gold"
+                          android:background="@drawable/dk_button_bg"/>
+                  </LinearLayout>
+
+                  <!-- Launch Button -->
+                  <Button
+                      android:id="@+id/btnLaunch"
+                      android:layout_width="match_parent"
+                      android:layout_height="56dp"
+                      android:text="UNLEASH DAIKATANA"
+                      android:textSize="18sp"
+                      android:textStyle="bold"
+                      android:textColor="@color/dk_gold"
+                      android:background="@drawable/dk_button_bg"/>
+
+              </LinearLayout>
+          </ScrollView>
+          EOF
+
+      - name: Generate Java Launcher, Game Activity & Touch Overlay
+        run: |
+          cat << 'EOF' > app/src/main/java/com/daikatana/port/LauncherActivity.java
+          package com.daikatana.port;
+
+          import android.app.Activity;
+          import android.content.ClipData;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.OpenableColumns;
+          import android.widget.ArrayAdapter;
+          import android.widget.Button;
+          import android.widget.CheckBox;
+          import android.widget.EditText;
+          import android.widget.Spinner;
+          import android.widget.TextView;
+          import android.widget.Toast;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.nio.charset.StandardCharsets;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class LauncherActivity extends Activity {
+              private static final int REQ_PICK_GAME_FILES = 1001;
+
+              private EditText etCmdArgs, etCfgEditor;
+              private Spinner spinnerLang;
+              private CheckBox cbLowEndMode, cbTouchControls;
+              private TextView tvPathStatus;
+              private File dataDir, cfgFile;
+
+              private final String[] languages = {"english", "polish", "german", "french", "spanish", "russian"};
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  setContentView(R.layout.activity_launcher);
+
+                  etCmdArgs = findViewById(R.id.etCmdArgs);
+                  etCfgEditor = findViewById(R.id.etCfgEditor);
+                  spinnerLang = findViewById(R.id.spinnerLang);
+                  cbLowEndMode = findViewById(R.id.cbLowEndMode);
+                  cbTouchControls = findViewById(R.id.cbTouchControls);
+                  tvPathStatus = findViewById(R.id.tvPathStatus);
+                  Button btnImportFiles = findViewById(R.id.btnImportFiles);
+                  Button btnSaveCfg = findViewById(R.id.btnSaveCfg);
+                  Button btnLaunch = findViewById(R.id.btnLaunch);
+
+                  File externalDir = getExternalFilesDir(null);
+                  dataDir = new File(externalDir, "data");
+                  if (!dataDir.exists() && !dataDir.mkdirs()) {
+                      Toast.makeText(this, "Cannot create data folder", Toast.LENGTH_SHORT).show();
+                  }
+                  cfgFile = new File(dataDir, "autoexec.cfg");
+
+                  refreshPathStatus();
+
+                  ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, languages);
+                  spinnerLang.setAdapter(adapter);
+
+                  SharedPreferences prefs = getSharedPreferences("dk_prefs", MODE_PRIVATE);
+                  etCmdArgs.setText(prefs.getString("cmd_args", ""));
+                  spinnerLang.setSelection(prefs.getInt("lang_idx", 0));
+                  cbLowEndMode.setChecked(prefs.getBoolean("low_end", true));
+                  cbTouchControls.setChecked(prefs.getBoolean("touch", true));
+
+                  loadCfg();
+
+                  btnImportFiles.setOnClickListener(v -> openFilePicker());
+
+                  btnSaveCfg.setOnClickListener(v -> {
+                      saveCfg();
+                      Toast.makeText(this, "autoexec.cfg saved!", Toast.LENGTH_SHORT).show();
+                  });
+
+                  btnLaunch.setOnClickListener(v -> {
+                      saveCfg();
+                      String selectedLang = languages[spinnerLang.getSelectedItemPosition()];
+                      String args = etCmdArgs.getText().toString().trim();
+
+                      prefs.edit()
+                          .putString("cmd_args", args)
+                          .putInt("lang_idx", spinnerLang.getSelectedItemPosition())
+                          .putBoolean("low_end", cbLowEndMode.isChecked())
+                          .putBoolean("touch", cbTouchControls.isChecked())
+                          .apply();
+
+                      Intent intent = new Intent(this, DaikatanaActivity.class);
+                      intent.putExtra("CMD_ARGS", args);
+                      intent.putExtra("LANGUAGE", selectedLang);
+                      intent.putExtra("LOW_END", cbLowEndMode.isChecked());
+                      intent.putExtra("TOUCH_ENABLED", cbTouchControls.isChecked());
+                      intent.putExtra("BASE_DIR", dataDir.getAbsolutePath());
+                      startActivity(intent);
+                  });
+              }
+
+              private void openFilePicker() {
+                  Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                  intent.addCategory(Intent.CATEGORY_OPENABLE);
+                  intent.setType("*/*");
+                  intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                  startActivityForResult(intent, REQ_PICK_GAME_FILES);
+              }
+
+              @Override
+              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+                  super.onActivityResult(requestCode, resultCode, data);
+                  if (requestCode != REQ_PICK_GAME_FILES || resultCode != RESULT_OK || data == null) {
+                      return;
+                  }
+
+                  List<Uri> uris = new ArrayList<>();
+                  if (data.getClipData() != null) {
+                      ClipData clipData = data.getClipData();
+                      for (int i = 0; i < clipData.getItemCount(); i++) {
+                          uris.add(clipData.getItemAt(i).getUri());
+                      }
+                  } else if (data.getData() != null) {
+                      uris.add(data.getData());
+                  }
+
+                  int copiedCount = 0;
+                  for (Uri uri : uris) {
+                      if (copyUriToDataDir(uri)) {
+                          copiedCount++;
+                      }
+                  }
+
+                  if (cfgFile.exists()) {
+                      loadCfg();
+                  }
+                  refreshPathStatus();
+                  Toast.makeText(this, "Copied files: " + copiedCount + "/" + uris.size(), Toast.LENGTH_LONG).show();
+              }
+
+              private boolean copyUriToDataDir(Uri uri) {
+                  String fileName = resolveFileName(uri);
+                  if (fileName == null || fileName.trim().isEmpty()) {
+                      return false;
+                  }
+                  File destFile = new File(dataDir, fileName);
+                  byte[] buffer = new byte[65536];
+                  try (InputStream in = getContentResolver().openInputStream(uri);
+                       OutputStream out = new FileOutputStream(destFile)) {
+                      if (in == null) return false;
+                      int len;
+                      while ((len = in.read(buffer)) != -1) {
+                          out.write(buffer, 0, len);
+                      }
+                      out.flush();
+                      return true;
+                  } catch (Exception e) {
+                      e.printStackTrace();
+                      return false;
+                  }
+              }
+
+              private String resolveFileName(Uri uri) {
+                  String name = null;
+                  try (Cursor cursor = getContentResolver().query(uri, null, null, null, null)) {
+                      if (cursor != null && cursor.moveToFirst()) {
+                          int idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                          if (idx != -1) {
+                              name = cursor.getString(idx);
+                          }
+                      }
+                  } catch (Exception e) {
+                      e.printStackTrace();
+                  }
+                  if (name == null && uri.getLastPathSegment() != null) {
+                      name = uri.getLastPathSegment();
+                      int slashIdx = name.lastIndexOf('/');
+                      if (slashIdx != -1) {
+                          name = name.substring(slashIdx + 1);
+                      }
+                  }
+                  return name;
+              }
+
+              private void refreshPathStatus() {
+                  String[] files = dataDir.list();
+                  int count = (files != null) ? files.length : 0;
+                  tvPathStatus.setText("App data folder:\n" + dataDir.getAbsolutePath() + "\nFiles in folder: " + count);
+              }
+
+              private void loadCfg() {
+                  if (!cfgFile.exists()) {
+                      String defaultCfg = "// Daikatana 1.3 Android Optimized Config\n"
+                              + "set gl_shadows \"0\"\n"
+                              + "set cl_particles \"1\"\n"
+                              + "set r_mode \"-1\"\n"
+                              + "set r_customwidth \"960\"\n"
+                              + "set r_customheight \"540\"\n"
+                              + "set vid_fullscreen \"1\"\n"
+                              + "set snd_khz \"22\"\n"
+                              + "set sensitivity \"5.0\"\n";
+                      etCfgEditor.setText(defaultCfg);
+                      saveCfg();
+                      return;
+                  }
+                  try (FileInputStream fis = new FileInputStream(cfgFile)) {
+                      byte[] data = new byte[(int) cfgFile.length()];
+                      int read = fis.read(data);
+                      if (read > 0) {
+                          etCfgEditor.setText(new String(data, 0, read, StandardCharsets.UTF_8));
+                      }
+                  } catch (Exception e) {
+                      e.printStackTrace();
+                  }
+              }
+
+              private void saveCfg() {
+                  try (FileOutputStream fos = new FileOutputStream(cfgFile)) {
+                      fos.write(etCfgEditor.getText().toString().getBytes(StandardCharsets.UTF_8));
+                  } catch (Exception e) {
+                      e.printStackTrace();
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/daikatana/port/TouchOverlayView.java
+          package com.daikatana.port;
+
+          import android.content.Context;
+          import android.graphics.Canvas;
+          import android.graphics.Color;
+          import android.graphics.Paint;
+          import android.graphics.RectF;
+          import android.view.KeyEvent;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import org.libsdl.app.SDLActivity;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class TouchOverlayView extends View {
+              private static class VirtualButton {
+                  String label;
+                  int sdlKeyCode;
+                  RectF bounds;
+                  boolean pressed = false;
+
+                  VirtualButton(String label, int sdlKeyCode, float l, float t, float r, float b) {
+                      this.label = label;
+                      this.sdlKeyCode = sdlKeyCode;
+                      this.bounds = new RectF(l, t, r, b);
+                  }
+              }
+
+              private final List<VirtualButton> buttons = new ArrayList<>();
+              private final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+              private int movePointerId = -1;
+              private float moveOriginX, moveOriginY, moveCurrX, moveCurrY;
+              private int lookPointerId = -1;
+              private float lastLookX, lastLookY;
+
+              private static final int SDL_SCANCODE_W = KeyEvent.KEYCODE_W;
+              private static final int SDL_SCANCODE_A = KeyEvent.KEYCODE_A;
+              private static final int SDL_SCANCODE_S = KeyEvent.KEYCODE_S;
+              private static final int SDL_SCANCODE_D = KeyEvent.KEYCODE_D;
+              private static final int SDL_SCANCODE_SPACE = KeyEvent.KEYCODE_SPACE;
+              private static final int SDL_SCANCODE_LCTRL = KeyEvent.KEYCODE_CTRL_LEFT;
+              private static final int SDL_SCANCODE_E = KeyEvent.KEYCODE_E;
+              private static final int SDL_SCANCODE_ESCAPE = KeyEvent.KEYCODE_ESCAPE;
+              private static final int SDL_SCANCODE_2 = KeyEvent.KEYCODE_2;
+
+              public TouchOverlayView(Context context) {
+                  super(context);
+                  borderPaint.setStyle(Paint.Style.STROKE);
+                  borderPaint.setStrokeWidth(3f);
+                  borderPaint.setColor(Color.argb(160, 212, 175, 55));
+
+                  fillPaint.setStyle(Paint.Style.FILL);
+                  textPaint.setColor(Color.argb(210, 230, 223, 213));
+                  textPaint.setTextSize(32f);
+                  textPaint.setTextAlign(Paint.Align.CENTER);
+              }
+
+              @Override
+              protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+                  super.onSizeChanged(w, h, oldw, oldh);
+                  buttons.clear();
+                  float btnSize = h * 0.13f;
+                  float pad = 25f;
+
+                  buttons.add(new VirtualButton("ESC", SDL_SCANCODE_ESCAPE, pad, pad, pad + btnSize, pad + btnSize * 0.7f));
+                  buttons.add(new VirtualButton("USE", SDL_SCANCODE_E, w - pad - btnSize * 2.2f, pad, w - pad - btnSize * 1.2f, pad + btnSize * 0.7f));
+                  buttons.add(new VirtualButton("WEP+", SDL_SCANCODE_2, w - pad - btnSize, pad, w - pad, pad + btnSize * 0.7f));
+
+                  buttons.add(new VirtualButton("FIRE", SDL_SCANCODE_LCTRL, w - pad - btnSize * 1.4f, h - pad - btnSize * 1.4f, w - pad, h - pad));
+                  buttons.add(new VirtualButton("JUMP", SDL_SCANCODE_SPACE, w - pad - btnSize * 2.6f, h - pad - btnSize * 1.1f, w - pad - btnSize * 1.6f, h - pad));
+              }
+
+              @Override
+              protected void onDraw(Canvas canvas) {
+                  super.onDraw(canvas);
+                  for (VirtualButton btn : buttons) {
+                      fillPaint.setColor(btn.pressed ? Color.argb(140, 139, 0, 0) : Color.argb(65, 26, 20, 18));
+                      canvas.drawRoundRect(btn.bounds, 12f, 12f, fillPaint);
+                      canvas.drawRoundRect(btn.bounds, 12f, 12f, borderPaint);
+                      canvas.drawText(btn.label, btn.bounds.centerX(), btn.bounds.centerY() + 10f, textPaint);
+                  }
+
+                  if (movePointerId != -1) {
+                      fillPaint.setColor(Color.argb(60, 212, 175, 55));
+                      canvas.drawCircle(moveOriginX, moveOriginY, 110f, fillPaint);
+                      canvas.drawCircle(moveOriginX, moveOriginY, 110f, borderPaint);
+                      fillPaint.setColor(Color.argb(150, 139, 0, 0));
+                      canvas.drawCircle(moveCurrX, moveCurrY, 45f, fillPaint);
+                  }
+              }
+
+              @Override
+              public boolean onTouchEvent(MotionEvent event) {
+                  int action = event.getActionMasked();
+                  int index = event.getActionIndex();
+                  int pointerId = event.getPointerId(index);
+                  float x = event.getX(index);
+                  float y = event.getY(index);
+
+                  switch (action) {
+                      case MotionEvent.ACTION_DOWN:
+                      case MotionEvent.ACTION_POINTER_DOWN:
+                          boolean hitButton = false;
+                          for (VirtualButton btn : buttons) {
+                              if (btn.bounds.contains(x, y)) {
+                                  btn.pressed = true;
+                                  SDLActivity.onNativeKeyDown(btn.sdlKeyCode);
+                                  hitButton = true;
+                              }
+                          }
+                          if (!hitButton) {
+                              if (x < getWidth() * 0.45f && movePointerId == -1) {
+                                  movePointerId = pointerId;
+                                  moveOriginX = moveCurrX = x;
+                                  moveOriginY = moveCurrY = y;
+                              } else if (lookPointerId == -1) {
+                                  lookPointerId = pointerId;
+                                  lastLookX = x;
+                                  lastLookY = y;
+                              }
+                          }
+                          break;
+
+                      case MotionEvent.ACTION_MOVE:
+                          for (int i = 0; i < event.getPointerCount(); i++) {
+                              int pId = event.getPointerId(i);
+                              float px = event.getX(i);
+                              float py = event.getY(i);
+
+                              if (pId == movePointerId) {
+                                  moveCurrX = px;
+                                  moveCurrY = py;
+                                  updateMoveKeys(px - moveOriginX, py - moveOriginY);
+                              } else if (pId == lookPointerId) {
+                                  float dx = (px - lastLookX) * 1.8f;
+                                  float dy = (py - lastLookY) * 1.8f;
+                                  SDLActivity.onNativeMouse(0, MotionEvent.ACTION_MOVE, dx, dy, true);
+                                  lastLookX = px;
+                                  lastLookY = py;
+                              }
+                          }
+                          break;
+
+                      case MotionEvent.ACTION_UP:
+                      case MotionEvent.ACTION_POINTER_UP:
+                      case MotionEvent.ACTION_CANCEL:
+                          if (pointerId == movePointerId) {
+                              movePointerId = -1;
+                              updateMoveKeys(0, 0);
+                          } else if (pointerId == lookPointerId) {
+                              lookPointerId = -1;
+                          }
+                          for (VirtualButton btn : buttons) {
+                              if (btn.pressed && (btn.bounds.contains(x, y) || action == MotionEvent.ACTION_CANCEL)) {
+                                  btn.pressed = false;
+                                  SDLActivity.onNativeKeyUp(btn.sdlKeyCode);
+                              }
+                          }
+                          break;
+                  }
+                  invalidate();
+                  return true;
+              }
+
+              private void updateMoveKeys(float dx, float dy) {
+                  float threshold = 35f;
+                  sendKey(SDL_SCANCODE_W, dy < -threshold);
+                  sendKey(SDL_SCANCODE_S, dy > threshold);
+                  sendKey(SDL_SCANCODE_A, dx < -threshold);
+                  sendKey(SDL_SCANCODE_D, dx > threshold);
+              }
+
+              private void sendKey(int scancode, boolean down) {
+                  if (down) SDLActivity.onNativeKeyDown(scancode);
+                  else SDLActivity.onNativeKeyUp(scancode);
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/daikatana/port/DaikatanaActivity.java
+          package com.daikatana.port;
+
+          import android.os.Bundle;
+          import android.system.Os;
+          import android.view.ViewGroup;
+          import android.widget.FrameLayout;
+          import org.libsdl.app.SDLActivity;
+          import java.util.ArrayList;
+          import java.util.Arrays;
+          import java.util.List;
+
+          public class DaikatanaActivity extends SDLActivity {
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  boolean lowEnd = getIntent().getBooleanExtra("LOW_END", true);
+                  try {
+                      Os.setenv("LIBGL_ES", "2", true);
+                      Os.setenv("LIBGL_MIPMAP", "1", true);
+                      if (lowEnd) {
+                          Os.setenv("LIBGL_BATCH", "1", true);
+                          Os.setenv("LIBGL_FB", "2", true);
+                          Os.setenv("LIBGL_NOERROR", "1", true);
+                      }
+                  } catch (Exception e) {
+                      e.printStackTrace();
+                  }
+
+                  super.onCreate(savedInstanceState);
+
+                  boolean touchEnabled = getIntent().getBooleanExtra("TOUCH_ENABLED", true);
+                  if (touchEnabled && mLayout != null) {
+                      TouchOverlayView overlay = new TouchOverlayView(this);
+                      mLayout.addView(overlay, new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.MATCH_PARENT
+                      ));
+                  }
+              }
+
+              @Override
+              protected String[] getLibraries() {
+                  return new String[] {
+                      "SDL3",
+                      "gl4es",
+                      "main"
+                  };
+              }
+
+              @Override
+              protected String[] getArguments() {
+                  List<String> args = new ArrayList<>();
+                  String baseDir = getIntent().getStringExtra("BASE_DIR");
+                  String lang = getIntent().getStringExtra("LANGUAGE");
+                  String customArgs = getIntent().getStringExtra("CMD_ARGS");
+
+                  if (baseDir != null) {
+                      args.add("+set");
+                      args.add("basedir");
+                      args.add(baseDir);
+                  }
+                  if (lang != null && !lang.isEmpty()) {
+                      args.add("+set");
+                      args.add("lang");
+                      args.add(lang);
+                  }
+                  if (customArgs != null && !customArgs.isEmpty()) {
+                      args.addAll(Arrays.asList(customArgs.trim().split("\\s+")));
+                  }
+                  return args.toArray(new String[0]);
+              }
+          }
+          EOF
+
+      - name: Generate AndroidManifest.xml and CMakeLists.txt
+        run: |
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-feature android:glEsVersion="0x00020000" android:required="true" />
+
+              <application
+                  android:allowBackup="true"
+                  android:label="Daikatana 1.3"
+                  android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+
+                  <activity
+                      android:name=".LauncherActivity"
+                      android:exported="true"
+                      android:screenOrientation="portrait">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <activity
+                      android:name=".DaikatanaActivity"
+                      android:configChanges="keyboard|keyboardHidden|orientation|screenSize|navigation"
+                      android:screenOrientation="sensorLandscape"
+                      android:exported="false" />
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > app/jni/CMakeLists.txt
+          cmake_minimum_required(VERSION 3.22.1)
+          project(daikatana_android)
+
+          set(SDL_SHARED ON CACHE BOOL "" FORCE)
+          set(SDL_STATIC OFF CACHE BOOL "" FORCE)
+          add_subdirectory(SDL3)
+
+          file(GLOB_RECURSE GL4ES_SOURCES "gl4es/src/*.c")
+          add_library(gl4es SHARED ${GL4ES_SOURCES})
+          target_include_directories(gl4es PUBLIC gl4es/include)
+          target_compile_definitions(gl4es PRIVATE NOX11 NOEGL NO_INIT_CONSTRUCTOR)
+          target_link_libraries(gl4es GLESv2 log m dl)
+
+          file(GLOB_RECURSE ENGINE_SOURCES
+              "daikatana/Daikatana/*.c" "daikatana/Daikatana/*.cpp"
+              "daikatana/Shared/*.c" "daikatana/Shared/*.cpp"
+              "daikatana/dlls/*.c" "daikatana/dlls/*.cpp"
+              "daikatana/libent/*.c" "daikatana/libent/*.cpp"
+              "daikatana/IonCommon/*.c" "daikatana/IonCommon/*.cpp"
+          )
+          list(FILTER ENGINE_SOURCES EXCLUDE REGEX ".*([Ww]in32|[Ww]indows|[Dd]edicated|[Dd]irectX|[Mm]iles|[Ww]insock).*")
+          if(NOT ENGINE_SOURCES)
+              message(FATAL_ERROR "No engine sources found - adjust the GLOB paths to the real source layout")
+          endif()
+
+          add_library(main SHARED ${ENGINE_SOURCES})
+          target_include_directories(main PRIVATE
+              daikatana/Daikatana
+              daikatana/Shared
+              daikatana/dlls
+              daikatana/libent
+              daikatana/IonCommon
+              gl4es/include
+              SDL3/include
+          )
+          target_compile_definitions(main PRIVATE
+              USE_SDL3
+              REF_HARD_LINKED
+              GAME_HARD_LINKED
+              stricmp=strcasecmp
+              _stricmp=strcasecmp
+              strnicmp=strncasecmp
+          )
+          target_link_libraries(main SDL3 gl4es GLESv2 log android m z dl)
+          EOF
+
+      - name: Build Android APK
+        run: gradle assembleDebug --stacktrace
+
+      - name: Upload Daikatana APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Daikatana-1.3-Android-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
