@@ -169,16 +169,51 @@ jobs:
                       f.write(txt)
           EOF
 
-      - name: Grant execute permission for gradlew
-        run: chmod +x gradlew
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.5"
 
-      - name: Build Android APK (Release arm64-v8a)
-        run: ./gradlew assembleRelease
+      - name: Inspect touch controls support
+        continue-on-error: true
+        run: |
+          {
+            echo "## Touch controls check"
+            echo '```'
+            grep -rIl -i -E "SDL_FINGER|SDL_TOUCH|onTouchEvent|MotionEvent|touchscreen|virtual.?(joystick|pad|button)|on.?screen" \
+              --include=*.java --include=*.kt --include=*.c --include=*.cpp --include=*.h . 2>/dev/null \
+              | grep -v -E "/(build|\.git)/" | head -60 || true
+            echo '```'
+            echo "## Project layout"
+            echo '```'
+            find . -maxdepth 3 \( -name "gradlew" -o -name "settings.gradle*" -o -name "build.gradle*" -o -name "AndroidManifest.xml" -o -name "*.mk" -o -name "CMakeLists.txt" \) -not -path "./.git/*" | head -40
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Build Android APK (Debug, installable)
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/26.1.10909125
+        run: |
+          GRADLEW=$(find . -maxdepth 3 -name gradlew -type f | head -n1)
+          if [ -n "$GRADLEW" ]; then
+            chmod +x "$GRADLEW"
+            cd "$(dirname "$GRADLEW")"
+            ./gradlew assembleDebug --stacktrace
+          else
+            echo "No gradlew in repo - using Gradle 8.5 from setup-gradle"
+            SETTINGS=$(find . -maxdepth 3 \( -name settings.gradle -o -name settings.gradle.kts \) | head -n1)
+            if [ -z "$SETTINGS" ]; then
+              echo "::error::No Gradle project found (no gradlew, no settings.gradle). Repo layout:"
+              find . -maxdepth 3 -not -path "./.git/*" | head -100
+              exit 1
+            fi
+            cd "$(dirname "$SETTINGS")"
+            gradle assembleDebug --stacktrace
+          fi
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: daikatana-android-arm64-release
-          path: app/build/outputs/apk/release/*.apk
+          name: daikatana-android-arm64-debug
+          path: "**/build/outputs/apk/debug/*.apk"
+          if-no-files-found: error
