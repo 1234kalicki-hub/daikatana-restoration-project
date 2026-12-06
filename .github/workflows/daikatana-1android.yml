@@ -44,6 +44,7 @@ jobs:
             || git clone --depth 1 "https://github.com/${DK_REPO}.git" deps/daikatana
           git clone --depth 1 --branch release-3.2.8 https://github.com/libsdl-org/SDL.git deps/SDL3
           git clone --depth 1 https://github.com/ptitSeb/gl4es.git deps/gl4es
+          git clone --depth 1 https://github.com/libsdl-org/SDL_net.git deps/SDL3_net
           echo "=== Daikatana source layout ==="
           ls -la deps/daikatana
           find deps/daikatana -maxdepth 2 -type d | head -80
@@ -65,6 +66,7 @@ jobs:
 
           ln -sfn "$(pwd)/deps/SDL3" app/jni/SDL3
           ln -sfn "$(pwd)/deps/gl4es" app/jni/gl4es
+          ln -sfn "$(pwd)/deps/SDL3_net" app/jni/SDL3_net
           ln -sfn "$(pwd)/deps/daikatana" app/jni/daikatana
 
       - name: Patch MSVC-isms in sources (for-scope, "= NULL" pure virtuals, missing include)
@@ -99,10 +101,82 @@ jobs:
                       n += rw(os.path.join(dp, f), lambda s: pure.sub(lambda m: m.group(1) + (m.group(2) or '') + ' = 0;', s))
           print('pure-virtual "= NULL" fixed in files:', n)
 
+          # 4) "..."__TIME__ (C++11 traktuje to jak literal uzytkownika) -> dodaj spacje
+          lit = re.compile(r'"(__TIME__|__DATE__|__FILE__)')
+          n = 0
+          for dp, dn, fn in os.walk(root):
+              if '/.git' in dp: continue
+              for f in fn:
+                  if f.lower().endswith(('.h', '.hpp', '.cpp', '.c', '.inl')):
+                      n += rw(os.path.join(dp, f), lambda s: lit.sub(lambda m: '" ' + m.group(1), s))
+          print('string-literal macro spacing fixed in files:', n)
+
+          # 5) jawne wywolanie konstruktora "CInterfaceBox::CInterfaceBox();" -> clang odrzuca
+          ctor = re.compile(r'^(\s*)(\w+)::\2\s*\(\s*\)\s*;', re.M)
+          n = 0
+          for dp, dn, fn in os.walk(root):
+              if '/.git' in dp: continue
+              for f in fn:
+                  if f.lower().endswith(('.cpp', '.h')):
+                      n += rw(os.path.join(dp, f), lambda s: ctor.sub(lambda m: m.group(1) + ';', s))
+          print('explicit ctor calls removed in files:', n)
+
+          # 6) "(cond) ? voidcall() : x = y;" -> if/else
+          tern = re.compile(r'^(\s*)\((.+?)\)\s*\?\s*(ComputeEndAngleWrap[^:;?]+?\))\s*:\s*([^;]+?);[ \t]*(\r?)$', re.M)
+          n = 0
+          for dp, dn, fn in os.walk(root):
+              if '/.git' in dp: continue
+              for f in fn:
+                  if f.lower().endswith(('.cpp', '.h')):
+                      n += rw(os.path.join(dp, f), lambda s: tern.sub(
+                          lambda m: '%sif (%s) %s; else %s;%s' % (m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)), s))
+          print('void-ternaries rewritten in files:', n)
+
           # 3) cmdlib.cpp uzywa memmgr bez dolaczenia naglowka
           p = root + '/Shared/cmdlib.cpp'
           print('cmdlib.cpp include:', rw(p, lambda s: s if 'memmgrcommon.h' in s else
               s.replace('#include "cmdlib.h"', '#include "cmdlib.h"\r\n#include "memmgrcommon.h"', 1)))
+          PYEOF
+
+      - name: Case-insensitive include shims (Windows -> Linux)
+        run: |
+          python3 - << 'PYEOF'
+          import os, re
+          root = os.path.abspath('deps/daikatana')
+          shim = os.path.abspath('app/jni/ci_include')
+          os.makedirs(shim, exist_ok=True)
+          exact, lower = set(), {}
+          srcs = []
+          for dp, dn, fn in os.walk(root):
+              if '/.git' in dp: continue
+              for f in fn:
+                  exact.add(f)
+                  lower.setdefault(f.lower(), os.path.join(dp, f))
+                  if f.lower().endswith(('.c', '.cpp', '.h', '.hpp', '.inl')):
+                      srcs.append(os.path.join(dp, f))
+          inc = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.M)
+          made = {}
+          for p in srcs:
+              try:
+                  txt = open(p, encoding='latin-1').read()
+              except OSError:
+                  continue
+              for m in inc.finditer(txt):
+                  tok = m.group(1).replace(chr(92), '/')
+                  base = os.path.basename(tok)
+                  if base in exact or tok in made:
+                      continue
+                  hit = lower.get(base.lower())
+                  if not hit:
+                      continue
+                  dst = os.path.join(shim, tok)
+                  os.makedirs(os.path.dirname(dst), exist_ok=True)
+                  with open(dst, 'w') as fh:
+                      fh.write('#pragma once\n#include "%s"\n' % hit)
+                  made[tok] = hit
+          print('include shims created:', len(made))
+          for k, v in sorted(made.items()):
+              print('  ', k, '->', os.path.relpath(v, root))
           PYEOF
 
       - name: Generate Windows compat headers
@@ -150,10 +224,16 @@ jobs:
           #define STD_OUTPUT_HANDLE ((DWORD)-11)
           static inline HANDLE GetStdHandle(DWORD n) { (void)n; return (HANDLE)0; }
           static inline BOOL SetConsoleCursorPosition(HANDLE h, COORD c) { (void)h; (void)c; return 1; }
-          static inline DWORD GetTickCount(void) {
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+          static inline unsigned long GetTickCount(void) {
               struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-              return (DWORD)(ts.tv_sec * 1000u + ts.tv_nsec / 1000000u);
+              return (unsigned long)(ts.tv_sec * 1000u + ts.tv_nsec / 1000000u);
           }
+          #ifdef __cplusplus
+          }
+          #endif
           #define timeGetTime GetTickCount
           #define getwd(b) getcwd((b), 1024)
           #define strcmpi strcasecmp
@@ -185,10 +265,108 @@ jobs:
           #define _chdir chdir
           #define _access access
           #define _fileno fileno
-          #define _strlwr(s) do{for(char*_p=(s);*_p;++_p)*_p=(char)tolower((unsigned char)*_p);}while(0)
-          #define _strupr(s) do{for(char*_p=(s);*_p;++_p)*_p=(char)toupper((unsigned char)*_p);}while(0)
           #define _mkdir(p) mkdir((p),0755)
           #define Sleep(ms) usleep((ms)*1000)
+          #include <dlfcn.h>
+          #include <fcntl.h>
+          #include <sys/stat.h>
+          #include <sys/time.h>
+          #define LoadLibrary(x) dlopen((x), RTLD_NOW)
+          #define LoadLibraryA(x) dlopen((x), RTLD_NOW)
+          #define GetProcAddress(h, n) dlsym((h), (n))
+          #define FreeLibrary(h) dlclose(h)
+          #define MB_OK 0
+          #define MB_ICONEXCLAMATION 0
+          #define MB_ICONERROR 0
+          #define MB_ICONWARNING 0
+          #define MB_ICONINFORMATION 0
+          #define MB_YESNO 0
+          #define MB_TOPMOST 0
+          #define MB_SETFOREGROUND 0
+          #define MessageBox(h,t,c,f) (0)
+          #define MessageBoxA(h,t,c,f) (0)
+          #define OutputDebugString(x) ((void)0)
+          #define OutputDebugStringA(x) ((void)0)
+          #define _CrtDumpMemoryLeaks() (0)
+          #define _CrtSetDbgFlag(x) (0)
+          #define _CrtSetReportMode(a,b) (0)
+          #define _CrtSetReportFile(a,b) (0)
+          #define _CrtSetBreakAlloc(a) (0)
+          #define _CRT_ERROR 1
+          #define _CRT_WARN 0
+          #define _CRT_ASSERT 2
+          #define _CRTDBG_ALLOC_MEM_DF 0x01
+          #define _CRTDBG_DELAY_FREE_MEM_DF 0x02
+          #define _CRTDBG_LEAK_CHECK_DF 0x20
+          #define _CRTDBG_REPORT_FLAG (-1)
+          #define _CRTDBG_MODE_FILE 1
+          #define _CRTDBG_MODE_DEBUG 2
+          #define _CRTDBG_FILE_STDERR ((void*)0)
+          /* rejestr / procesy / dyski / pliki: atrapy (Android nic z tego nie uzywa) */
+          typedef void *HKEY, *HICON, *HBRUSH, *HCURSOR, *HFONT, *HBITMAP, *HPALETTE;
+          typedef unsigned char *LPBYTE, *PBYTE;
+          typedef DWORD *LPDWORD;
+          typedef HKEY *PHKEY;
+          typedef union _LARGE_INTEGER { struct { DWORD LowPart; LONG HighPart; } u; int64_t QuadPart; } LARGE_INTEGER;
+          typedef struct _FILETIME { DWORD dwLowDateTime; DWORD dwHighDateTime; } FILETIME;
+          typedef struct _SECURITY_ATTRIBUTES { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; } SECURITY_ATTRIBUTES;
+          typedef struct _WIN32_FIND_DATA { DWORD dwFileAttributes; FILETIME ftCreationTime, ftLastAccessTime, ftLastWriteTime; DWORD nFileSizeHigh, nFileSizeLow, dwReserved0, dwReserved1; char cFileName[260]; char cAlternateFileName[14]; } WIN32_FIND_DATA, WIN32_FIND_DATAA;
+          typedef struct _STARTUPINFO { DWORD cb; char *lpReserved, *lpDesktop, *lpTitle; DWORD dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags; WORD wShowWindow, cbReserved2; BYTE *lpReserved2; HANDLE hStdInput, hStdOutput, hStdError; } STARTUPINFO, STARTUPINFOA;
+          typedef struct _PROCESS_INFORMATION { HANDLE hProcess, hThread; DWORD dwProcessId, dwThreadId; } PROCESS_INFORMATION;
+          typedef void *LPDIRECTSOUND, *LPDIRECTSOUNDBUFFER, *LPDIRECTSOUND3DLISTENER, *LPDIRECTSOUND3DBUFFER;
+          #define HKEY_LOCAL_MACHINE ((HKEY)(intptr_t)0x80000002)
+          #define HKEY_CURRENT_USER ((HKEY)(intptr_t)0x80000001)
+          #define HKEY_CLASSES_ROOT ((HKEY)(intptr_t)0x80000000)
+          #define KEY_READ 0x20019
+          #define KEY_WRITE 0x20006
+          #define KEY_ALL_ACCESS 0xF003F
+          #define ERROR_SUCCESS 0L
+          #define REG_SZ 1
+          #define REG_DWORD 4
+          #define INVALID_HANDLE_VALUE ((HANDLE)(intptr_t)-1)
+          #define DRIVE_CDROM 5
+          #define DRIVE_UNKNOWN 0
+          #define SW_SHOWNORMAL 1
+          #define SW_SHOW 5
+          #define SW_HIDE 0
+          #define STARTF_USESHOWWINDOW 0x1
+          #define CREATE_DEFAULT_ERROR_MODE 0x4000000
+          #define FILE_ATTRIBUTE_DIRECTORY 0x10
+          #define RegOpenKeyEx(a,b,c,d,e) (1L)
+          #define RegOpenKeyExA(a,b,c,d,e) (1L)
+          #define RegQueryValueEx(a,b,c,d,e,f) (1L)
+          #define RegQueryValueExA(a,b,c,d,e,f) (1L)
+          #define RegCloseKey(a) (0L)
+          #define GetDriveType(x) (0)
+          #define GetDriveTypeA(x) (0)
+          #define FindFirstFile(a,b) INVALID_HANDLE_VALUE
+          #define FindFirstFileA(a,b) INVALID_HANDLE_VALUE
+          #define FindNextFile(a,b) (0)
+          #define FindNextFileA(a,b) (0)
+          #define FindClose(a) (0)
+          #define CreateProcess(a,b,c,d,e,f,g,h,i,j) (0)
+          #define CreateProcessA(a,b,c,d,e,f,g,h,i,j) (0)
+          #define CloseHandle(h) (1)
+          #define QueryPerformanceCounter(p) ((p)->QuadPart = (int64_t)GetTickCount() * 1000, 1)
+          #define QueryPerformanceFrequency(p) ((p)->QuadPart = 1000000, 1)
+          #define GetUserName(buf,psz) dk_GetUserName((buf),(psz))
+          #define GetUserNameA(buf,psz) dk_GetUserName((buf),(psz))
+          static inline BOOL dk_GetUserName(char *buf, DWORD *size) { const char *n = "player"; if (buf && size && *size > 7) { strcpy(buf, n); *size = 7; return 1; } return 0; }
+          static inline char *itoa(int v, char *buf, int base) {
+              if (base == 16) snprintf(buf, 34, "%x", (unsigned)v); else if (base == 8) snprintf(buf, 34, "%o", (unsigned)v); else snprintf(buf, 34, "%d", v);
+              return buf;
+          }
+          static inline char *_itoa(int v, char *buf, int base) { return itoa(v, buf, base); }
+          static inline char *_strlwr(char *s) { for (char *p = s; p && *p; ++p) *p = (char)tolower((unsigned char)*p); return s; }
+          static inline char *_strupr(char *s) { for (char *p = s; p && *p; ++p) *p = (char)toupper((unsigned char)*p); return s; }
+          static inline char *strlwr(char *s) { return _strlwr(s); }
+          static inline char *strupr(char *s) { return _strupr(s); }
+          static inline long filelength(int fd) { struct stat st; return fstat(fd, &st) == 0 ? (long)st.st_size : -1L; }
+          static inline long _filelength(int fd) { return filelength(fd); }
+          #ifdef __cplusplus
+          /* spawn.cpp wola dlclose("world.so") - atrapa */
+          static inline int dlclose(const char *) { return 0; }
+          #endif
           #ifdef __cplusplus
           #include <algorithm>
           #include <functional>
@@ -227,7 +405,7 @@ jobs:
           #endif
 
           EOF
-          for h in Windows.h direct.h io.h process.h conio.h winsock.h winsock2.h ws2tcpip.h mmsystem.h shlobj.h tchar.h excpt.h crtdbg.h ddraw.h dsound.h commctrl.h shellapi.h wincon.h; do
+          for h in Windows.h direct.h io.h process.h conio.h winsock.h winsock2.h ws2tcpip.h mmsystem.h shlobj.h tchar.h excpt.h crtdbg.h ddraw.h dsound.h commctrl.h shellapi.h wincon.h dbghelp.h windowsx.h dinput.h objbase.h ole2.h basetsd.h winbase.h wingdi.h winuser.h shlwapi.h psapi.h imm.h; do
             printf '#pragma once\n#include "windows.h"\n' > "app/jni/compat/$h"
           done
 
@@ -968,6 +1146,7 @@ jobs:
               protected String[] getLibraries() {
                   return new String[] {
                       "SDL3",
+                      "SDL3_net",
                       "gl4es",
                       "main"
                   };
@@ -1098,6 +1277,12 @@ jobs:
           set(SDL_STATIC OFF CACHE BOOL "" FORCE)
           add_subdirectory(SDL3)
 
+          # SDL3_net (wymagane przez udpclient.cpp, net_sdl3.cpp, GOA)
+          file(GLOB SDLNET_SOURCES "SDL3_net/src/*.c")
+          add_library(SDL3_net SHARED ${SDLNET_SOURCES})
+          target_include_directories(SDL3_net PUBLIC SDL3_net/include PRIVATE SDL3_net/src SDL3/include)
+          target_link_libraries(SDL3_net PRIVATE SDL3::SDL3 log)
+
           file(GLOB_RECURSE GL4ES_SOURCES "gl4es/src/*.c")
           list(FILTER GL4ES_SOURCES EXCLUDE REGEX ".*/src/(agl|glx/hardext_x11|glx/glx_gbm).*")
           add_library(gl4es SHARED ${GL4ES_SOURCES})
@@ -1135,13 +1320,14 @@ jobs:
               add_library(${NAME} ${TYPE} ${SRC})
               dk_target_include_dirs(INC "${DSP_FILE}")
               target_include_directories(${NAME} PRIVATE
-                  ${CMAKE_CURRENT_SOURCE_DIR}/compat ${INC} gl4es/include SDL3/include)
+                  ${CMAKE_CURRENT_SOURCE_DIR}/compat ${INC} gl4es/include SDL3/include SDL3_net/include
+                  ${CMAKE_CURRENT_SOURCE_DIR}/ci_include)
               target_compile_definitions(${NAME} PRIVATE
                   USE_SDL3 TONGUE_ENGLISH C_ONLY ${DK_BITS}
                   REF_HARD_LINKED GAME_HARD_LINKED
                   stricmp=strcasecmp _stricmp=strcasecmp strnicmp=strncasecmp)
               target_compile_options(${NAME} PRIVATE
-                  -w -fms-extensions -fms-compatibility -fms-compatibility-version=19.29
+                  -w -Wno-c++11-narrowing -Wno-narrowing -ferror-limit=0 -fms-extensions -fms-compatibility -fms-compatibility-version=19.29
                   -U_MSC_VER -U_MSC_FULL_VER -U_MSC_BUILD -fcommon
                   $<$<COMPILE_LANGUAGE:CXX>:-std=gnu++14>
                   -include ${CMAKE_CURRENT_SOURCE_DIR}/compat/windows.h)
@@ -1166,11 +1352,12 @@ jobs:
 
           # silnik (biblioteka "main" ladowana przez SDLActivity); bez plikow win32/
           dk_android_target(main SHARED "${DK_ROOT}/base/daikatana.dsp")
-          target_link_libraries(main PRIVATE IonCommon SDL3::SDL3 gl4es GLESv2 log android m z dl)
+          target_link_libraries(main PRIVATE IonCommon SDL3::SDL3 SDL3_net gl4es GLESv2 log android m z dl)
           EOF
 
       - name: Auto-fix MSVC for-scope errors (iterative, arm64 check build)
         continue-on-error: true
+        timeout-minutes: 60
         run: |
           cat << 'PYEOF' > fix_forscope.py
           #!/usr/bin/env python3
@@ -1294,8 +1481,131 @@ jobs:
                       f.write("\n".join(lines))
               return changed
 
+
+          PTRDECL = None
+          def ptr_patch(name, n, typ):
+              """const-ify n-th param of function-pointer members declared as (*name)(...)"""
+              cnt = 0
+              rx = re.compile(r"\(\s*\*\s*" + re.escape(name) + r"\s*\)\s*\(([^()]*)\)")
+              for dp, dn, fn in os.walk(SRC_ROOT):
+                  if "/.git" in dp:
+                      continue
+                  for f in fn:
+                      if not f.lower().endswith((".h", ".hpp", ".cpp", ".c", ".inl")):
+                          continue
+                      p = os.path.join(dp, f)
+                      try:
+                          txt = open(p, encoding="latin-1", newline="").read()
+                      except OSError:
+                          continue
+                      if name not in txt:
+                          continue
+                      lines = txt.split("\n")
+                      ch = False
+                      for i, l in enumerate(lines):
+                          m = rx.search(l)
+                          if not m:
+                              continue
+                          ps = m.group(1).split(",")
+                          if len(ps) < n:
+                              continue
+                          pm = PARAM.match(ps[n - 1])
+                          if not pm or pm.group(2) != typ or ps[n - 1].strip().startswith("const"):
+                              continue
+                          ps[n - 1] = make_const(ps[n - 1])
+                          lines[i] = l[:m.start(1)] + ",".join(ps) + l[m.end(1):]
+                          ch = True
+                          cnt += 1
+                      if ch:
+                          with open(p, "w", encoding="latin-1", newline="") as fh:
+                              fh.write("\n".join(lines))
+              return cnt
+
+          def const_name(name, n, typ):
+              key = ("N", name, n, typ)
+              if key in const_done:
+                  return 0
+              const_done.add(key)
+              c = patch_lines_for(name, n, typ) + ptr_patch(name, n, typ)
+              if c:
+                  print("CONST-REF %s arg %d (%s&): %d places" % (name, n, typ, c))
+              return c
+
+          def callee_at(path, line, col):
+              """find (callee name, arg index) of the call whose argument list contains line:col"""
+              try:
+                  L = open(path, encoding="latin-1").read().split("\n")
+              except OSError:
+                  return None
+              pre = "\n".join(L[max(0, line - 8):line - 1] + [L[line - 1][:col - 1]]) if 0 < line <= len(L) else ""
+              depth, commas, i = 0, 0, len(pre) - 1
+              while i >= 0:
+                  ch = pre[i]
+                  if ch in ")]}":
+                      depth += 1
+                  elif ch in "([{":
+                      if depth == 0:
+                          if ch != "(":
+                              return None
+                          m = re.search(r"(\w+)\s*$", pre[:i])
+                          return (m.group(1), commas + 1) if m else None
+                      depth -= 1
+                  elif ch == "," and depth == 0:
+                      commas += 1
+                  i -= 1
+              return None
+
+          BIND = re.compile(r"^(/\S+?):(\d+):(\d+): error: (?:non-const lvalue reference to type '(\w+)' cannot bind to a temporary|binding reference of type '(\w+)' to value of type 'const \w+' drops 'const' qualifier)", re.M)
+          MISMATCH = re.compile(r"^(/\S+?):(\d+):\d+: error: assigning to '[^']*' from incompatible type '[^']*': type mismatch at (\d+)(?:st|nd|rd|th) parameter \('(const )?(\w+) &' vs '(const )?\w+ &'\)", re.M)
+          VOIDTERN = re.compile(r"^(/\S+?):(\d+):\d+: error: left operand to \? is void", re.M)
+
+          def fix_bind(text):
+              fixed = 0
+              for m in BIND.finditer(text):
+                  path, line, col = m.group(1), int(m.group(2)), int(m.group(3))
+                  typ = m.group(4) or m.group(5)
+                  r = callee_at(path, line, col)
+                  if r:
+                      fixed += const_name(r[0], r[1], typ)
+              return fixed
+
+          def fix_mismatch(text):
+              fixed = 0
+              for m in MISMATCH.finditer(text):
+                  path, line, n, lconst, typ = m.group(1), int(m.group(2)), int(m.group(3)), m.group(4), m.group(5)
+                  try:
+                      l = open(path, encoding="latin-1").read().split("\n")[line - 1]
+                  except (OSError, IndexError):
+                      continue
+                  a = re.search(r"(\w+)\s*=\s*&?\s*(\w+)\s*;", l)
+                  if not a:
+                      continue
+                  lhs, rhs = a.group(1), a.group(2)
+                  # message prints target type first, then source type
+                  if not lconst:      # target non-const, source const -> const-ify the pointer type
+                      fixed += const_name(lhs, n, typ)
+                  else:               # target const, source non-const -> const-ify the function
+                      fixed += const_name(rhs, n, typ)
+              return fixed
+
+          def fix_voidtern(text):
+              fixed = 0
+              for m in VOIDTERN.finditer(text):
+                  path, line = m.group(1), int(m.group(2))
+                  def fn(lines):
+                      l = lines[line - 1]
+                      mm = re.match(r"^(\s*)\((.+?)\)\s*\?\s*(.+?\))\s*:\s*([^;]+);\s*$", l)
+                      if not mm:
+                          return False
+                      lines[line - 1] = "%sif (%s) %s; else %s;" % mm.groups()
+                      return True
+                  if rw(path, fn):
+                      fixed += 1
+                      print("FIXED void-ternary %s:%d" % (path.split("/app/jni/")[-1], line))
+              return fixed
+
           seen, total = set(), 0
-          for it in range(1, 13):
+          for it in range(1, 31):
               log = "fix-iter%d.log" % it
               run([CMAKE, "--build", BUILD, "--", "-k", "0"], log)
               text = open(log, errors="replace").read()
@@ -1327,6 +1637,9 @@ jobs:
                       print("FIXED %s:%d  (%s '%s')" % (path.split("/app/jni/")[-1], line, kind, var))
               for m in NOTE.finditer(text):
                   fixed += fix_rvalue(m.group(1), int(m.group(2)), int(m.group(3)))
+              fixed += fix_bind(text)
+              fixed += fix_mismatch(text)
+              fixed += fix_voidtern(text)
               total += fixed
               print("iteration %d: %d fixes" % (it, fixed))
               if fixed == 0:
