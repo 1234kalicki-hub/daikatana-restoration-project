@@ -40,7 +40,8 @@ jobs:
       - name: Download Sources (Daikatana restoration, SDL3, GL4ES)
         run: |
           mkdir -p deps
-          git clone --depth 1 ${DK_BRANCH:+--branch $DK_BRANCH} "https://github.com/${DK_REPO}.git" deps/daikatana
+          git clone --depth 1 --branch "$DK_BRANCH" "https://github.com/${DK_REPO}.git" deps/daikatana \
+            || git clone --depth 1 "https://github.com/${DK_REPO}.git" deps/daikatana
           git clone --depth 1 --branch release-3.2.8 https://github.com/libsdl-org/SDL.git deps/SDL3
           git clone --depth 1 https://github.com/ptitSeb/gl4es.git deps/gl4es
           echo "=== Daikatana source layout ==="
@@ -66,15 +67,20 @@ jobs:
           ln -sfn "$(pwd)/deps/gl4es" app/jni/gl4es
           ln -sfn "$(pwd)/deps/daikatana" app/jni/daikatana
 
-      - name: Diagnostics - show failing headers
+      - name: Patch MSVC for-scope leak in dk_buffer.h
         run: |
-          echo "=== dk_buffer.h 170-190 ==="; sed -n '170,190p' deps/daikatana/user/dk_buffer.h | cut -c1-160
-          for f in user/dk_array.h user/dk_point.h; do
-            echo "=== $f ==="
-            for r in 255,265 570,576 600,607 45,58 154,160; do
-              echo "--- lines $r ---"; sed -n "${r}p" deps/daikatana/$f | cut -c1-160
-            done
-          done
+          # Stare MSVC6: zmienna z for(int pos...) jest widoczna po petli. Clang tego nie akceptuje.
+          python3 - << 'PYEOF'
+          import re
+          p = 'deps/daikatana/user/dk_buffer.h'
+          with open(p, encoding='latin-1', newline='') as f:
+              s = f.read()
+          s2 = re.sub(r'for\s*\(\s*int\s+pos\s*=\s*0\s*;\s*pos\s*<\s*num_chars_skipped\s*;\s*pos\+\+\s*\)',
+                      'int pos; for (pos = 0; pos < num_chars_skipped; pos++)', s, count=1)
+          print('dk_buffer.h: patched' if s2 != s else 'dk_buffer.h: pattern not found (auto-fix step will try)')
+          with open(p, 'w', encoding='latin-1', newline='') as f:
+              f.write(s2)
+          PYEOF
 
       - name: Generate Windows compat headers
         run: |
@@ -110,6 +116,8 @@ jobs:
           typedef const char *LPCSTR;
           typedef uint64_t UINT64;
           typedef int64_t INT64;
+          #define __int64 long long
+          #define __inline inline
           #ifndef TRUE
           #define TRUE 1
           #endif
@@ -148,6 +156,26 @@ jobs:
           #include <map>
           #include <memory>
           #include <limits>
+          #include <cmath>
+          #include <cstdlib>
+          #include <cstring>
+          #include <cstdio>
+          #include <cctype>
+          #include <cstdint>
+          #include <sstream>
+          #include <iostream>
+          #include <fstream>
+          #include <list>
+          #include <set>
+          #include <deque>
+          #include <queue>
+          #include <stack>
+          #include <utility>
+          #include <numeric>
+          #include <iterator>
+          #include <array>
+          #include <unordered_map>
+          #include <unordered_set>
           #endif
           #ifndef min
           #define min(a,b) (((a)<(b))?(a):(b))
@@ -166,6 +194,11 @@ jobs:
         run: |
           cat << 'EOF' > settings.gradle
           include ':app'
+          EOF
+
+          cat << 'EOF' > gradle.properties
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          org.gradle.daemon=false
           EOF
 
           cat << 'EOF' > build.gradle
@@ -857,7 +890,6 @@ jobs:
           import android.os.Bundle;
           import android.system.Os;
           import android.view.ViewGroup;
-          import android.widget.FrameLayout;
           import org.libsdl.app.SDLActivity;
           import java.util.ArrayList;
           import java.util.Arrays;
@@ -884,7 +916,7 @@ jobs:
                   boolean touchEnabled = getIntent().getBooleanExtra("TOUCH_ENABLED", true);
                   if (touchEnabled && mLayout != null) {
                       TouchOverlayView overlay = new TouchOverlayView(this);
-                      mLayout.addView(overlay, new FrameLayout.LayoutParams(
+                      mLayout.addView(overlay, new ViewGroup.LayoutParams(
                           ViewGroup.LayoutParams.MATCH_PARENT,
                           ViewGroup.LayoutParams.MATCH_PARENT
                       ));
@@ -1018,26 +1050,123 @@ jobs:
           target_link_libraries(main SDL3::SDL3 gl4es GLESv2 log android m z dl)
           EOF
 
+      - name: Auto-fix MSVC for-scope errors (iterative, arm64 check build)
+        continue-on-error: true
+        run: |
+          cat << 'PYEOF' > fix_forscope.py
+          #!/usr/bin/env python3
+          # Auto-fix MSVC6 "for-scope leak": variable declared in for(...) but used after the loop.
+          # Clang reports it as "use of undeclared identifier 'x'". We hoist the declaration out of the for.
+          import os, re, subprocess
+
+          SDK = os.environ.get("ANDROID_SDK_ROOT") or os.environ.get("ANDROID_HOME")
+          NDK = SDK + "/ndk/26.1.10909125"
+          CMAKE = SDK + "/cmake/3.22.1/bin/cmake"
+          NINJA = SDK + "/cmake/3.22.1/bin/ninja"
+          BUILD = "build-fix"
+          TYPES = r"(?:unsigned\s+)?(?:int|long|short|char|float|double|size_t|DWORD|UINT|BYTE|WORD|BOOL|ULONG|LONG)"
+          ERR = re.compile(r"^(/\S+?):(\d+):\d+: error: (use of undeclared identifier|redefinition of) '(\w+)'", re.M)
+
+          def run(cmd, log):
+              with open(log, "w") as f:
+                  return subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, text=True).returncode
+
+          cfg = [CMAKE, "-S", "app/jni", "-B", BUILD, "-G", "Ninja",
+                 "-DCMAKE_MAKE_PROGRAM=" + NINJA,
+                 "-DCMAKE_TOOLCHAIN_FILE=" + NDK + "/build/cmake/android.toolchain.cmake",
+                 "-DANDROID_ABI=arm64-v8a", "-DANDROID_PLATFORM=android-24", "-DANDROID_STL=c++_shared",
+                 "-DCMAKE_BUILD_TYPE=Release",
+                 "-DCMAKE_C_FLAGS=-O1 -DANDROID -DUSE_SDL3",
+                 "-DCMAKE_CXX_FLAGS=-O1 -DANDROID -DUSE_SDL3"]
+          rc = run(cfg, "fix-configure.log")
+          print("configure exit code:", rc)
+          if rc != 0:
+              print(open("fix-configure.log", errors="replace").read()[-3000:])
+              raise SystemExit(0)
+
+          def rw(path, fn):
+              with open(path, encoding="latin-1", newline="") as f:
+                  lines = f.read().split("\n")
+              changed = fn(lines)
+              if changed:
+                  with open(path, "w", encoding="latin-1", newline="") as f:
+                      f.write("\n".join(lines))
+              return changed
+
+          seen, total = set(), 0
+          for it in range(1, 13):
+              log = "fix-iter%d.log" % it
+              run([CMAKE, "--build", BUILD, "--", "-k", "0"], log)
+              text = open(log, errors="replace").read()
+              fixed = 0
+              for m in ERR.finditer(text):
+                  path, line, kind, var = m.group(1), int(m.group(2)), m.group(3), m.group(4)
+                  key = (path, line, kind, var)
+                  if key in seen or not os.path.isfile(path):
+                      continue
+                  seen.add(key)
+                  if kind == "use of undeclared identifier":
+                      pat = re.compile(r"\bfor\s*\(\s*(" + TYPES + r")\s+" + var + r"\s*=")
+                      def fn(lines):
+                          for j in range(min(line - 1, len(lines) - 1), max(-1, line - 90), -1):
+                              if pat.search(lines[j]):
+                                  lines[j] = pat.sub(lambda mm: "%s %s; for (%s =" % (mm.group(1), var, var), lines[j], count=1)
+                                  return True
+                          return False
+                  else:
+                      pat = re.compile(r"\b" + TYPES + r"\s+" + var + r";\s*for\s*\(\s*" + var + r"\s*=")
+                      def fn(lines):
+                          j = line - 1
+                          if 0 <= j < len(lines) and pat.search(lines[j]):
+                              lines[j] = pat.sub("for (" + var + " =", lines[j], count=1)
+                              return True
+                          return False
+                  if rw(path, fn):
+                      fixed += 1
+                      print("FIXED %s:%d  (%s '%s')" % (path.split("/app/jni/")[-1], line, kind, var))
+              total += fixed
+              print("iteration %d: %d fixes" % (it, fixed))
+              if fixed == 0:
+                  break
+
+          print("TOTAL fixes:", total)
+          last = open(log, errors="replace").read()
+          errs = sorted(set(re.sub(r"^/\S+/app/jni/", "", l)[:230] for l in last.split("\n") if "error:" in l))
+          print("=== remaining unique compiler errors: %d (first 60) ===" % len(errs))
+          for e in errs[:60]:
+              print(e)
+          PYEOF
+          python3 fix_forscope.py 2>&1 | tee fix-summary.log
+          # patch do wlasnego forka zrodel (do pobrania z artefaktow)
+          git -C deps/daikatana diff > forscope.patch || true
+          git -C deps/daikatana diff --stat | tail -30 || true
+
       - name: Build Android APK
         run: |
           set +e
           gradle assembleDebug --stacktrace --console=plain 2>&1 | tee build.log
           status=${PIPESTATUS[0]}
-          echo "=========== KEY ERRORS (short) ==========="
-          grep -nE "error:|fatal error:|undefined reference|undefined symbol|CMake Error|FAILED:" build.log | cut -c1-200 | head -40
-          echo "=========== dk_buffer.h 176-190 ==========="
-          sed -n '176,190p' deps/daikatana/user/dk_buffer.h | cut -c1-150
+          echo "=========== KEY ERRORS (unique) ==========="
+          grep -E "error:|fatal error:|undefined reference|undefined symbol|CMake Error" build.log \
+            | sed -E 's#/home/runner/work/[^/]+/[^/]+/##' | sort | uniq -c | sort -rn | cut -c1-220 | head -60
           exit $status
 
-      - name: Upload build log
+      - name: Upload build logs and for-scope patch
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: build-log
-          path: build.log
+          path: |
+            build.log
+            fix-summary.log
+            fix-iter*.log
+            fix-configure.log
+            forscope.patch
+          if-no-files-found: ignore
 
       - name: Upload Daikatana APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Daikatana-1.3-Android-APK
           path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
