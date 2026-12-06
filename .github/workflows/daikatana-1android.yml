@@ -872,7 +872,7 @@ jobs:
           file(GLOB_RECURSE GL4ES_SOURCES "gl4es/src/*.c")
           add_library(gl4es SHARED ${GL4ES_SOURCES})
           target_include_directories(gl4es PUBLIC gl4es/include)
-          target_compile_definitions(gl4es PRIVATE NOX11 NOEGL NO_INIT_CONSTRUCTOR)
+          target_compile_definitions(gl4es PRIVATE NOX11 NO_GBM NO_INIT_CONSTRUCTOR DEFAULT_ES=2)
           target_link_libraries(gl4es GLESv2 log m dl)
 
           file(GLOB_RECURSE ENGINE_SOURCES
@@ -905,11 +905,24 @@ jobs:
               _stricmp=strcasecmp
               strnicmp=strncasecmp
           )
-          target_link_libraries(main SDL3 gl4es GLESv2 log android m z dl)
+          target_link_libraries(main SDL3::SDL3 gl4es GLESv2 log android m z dl)
           EOF
 
       - name: Build Android APK
-        run: gradle assembleDebug --stacktrace
+        run: |
+          set +e
+          gradle assembleDebug --stacktrace --console=plain 2>&1 | tee build.log
+          status=${PIPESTATUS[0]}
+          echo "=========== KEY ERRORS (short) ==========="
+          grep -nE "error:|fatal error:|undefined reference|undefined symbol|CMake Error|FAILED:" build.log | cut -c1-200 | head -40
+          exit $status
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
 
       - name: Upload Daikatana APK Artifact
         uses: actions/upload-artifact@v4
