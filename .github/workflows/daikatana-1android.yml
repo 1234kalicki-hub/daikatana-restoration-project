@@ -66,6 +66,87 @@ jobs:
           ln -sfn "$(pwd)/deps/gl4es" app/jni/gl4es
           ln -sfn "$(pwd)/deps/daikatana" app/jni/daikatana
 
+      - name: Diagnostics - show failing headers
+        run: |
+          for f in user/dk_array.h user/dk_point.h; do
+            echo "=== $f ==="
+            for r in 255,265 570,576 600,607 45,58 154,160; do
+              echo "--- lines $r ---"; sed -n "${r}p" deps/daikatana/$f | cut -c1-160
+            done
+          done
+
+      - name: Generate Windows compat headers
+        run: |
+          mkdir -p app/jni/compat
+          cat << 'EOF' > app/jni/compat/windows.h
+          #pragma once
+          #include <stdint.h>
+          #include <stddef.h>
+          #include <stdlib.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <strings.h>
+          #include <ctype.h>
+          #include <errno.h>
+          #include <time.h>
+          #include <unistd.h>
+          #include <sys/types.h>
+          #include <sys/stat.h>
+          #include <math.h>
+
+          #ifndef DK_WIN_COMPAT
+          #define DK_WIN_COMPAT 1
+          typedef int BOOL;
+          typedef uint8_t BYTE;
+          typedef uint16_t WORD;
+          typedef uint32_t DWORD;
+          typedef int32_t LONG;
+          typedef uint32_t ULONG;
+          typedef unsigned int UINT;
+          typedef int INT;
+          typedef void *HANDLE, *HWND, *HINSTANCE, *HMODULE, *HDC, *HGLRC, *LPVOID, *PVOID;
+          typedef char *LPSTR;
+          typedef const char *LPCSTR;
+          typedef int64_t __int64;
+          typedef uint64_t UINT64;
+          typedef int64_t INT64;
+          #ifndef TRUE
+          #define TRUE 1
+          #endif
+          #ifndef FALSE
+          #define FALSE 0
+          #endif
+          #define MAX_PATH 260
+          #define WINAPI
+          #define CALLBACK
+          #define APIENTRY
+          #define __cdecl
+          #define __stdcall
+          #define __fastcall
+          #define __forceinline inline
+          #define __declspec(x)
+          #define _MAX_PATH 260
+          #define _stricmp strcasecmp
+          #define _strnicmp strncasecmp
+          #define _snprintf snprintf
+          #define _vsnprintf vsnprintf
+          #define _strdup strdup
+          #define _unlink unlink
+          #define _getcwd getcwd
+          #define _chdir chdir
+          #define _access access
+          #define _fileno fileno
+          #define _strlwr(s) do{for(char*_p=(s);*_p;++_p)*_p=(char)tolower((unsigned char)*_p);}while(0)
+          #define _strupr(s) do{for(char*_p=(s);*_p;++_p)*_p=(char)toupper((unsigned char)*_p);}while(0)
+          #define _mkdir(p) mkdir((p),0755)
+          #define Sleep(ms) usleep((ms)*1000)
+          #endif
+
+          EOF
+          for h in Windows.h direct.h io.h process.h conio.h winsock.h winsock2.h ws2tcpip.h mmsystem.h shlobj.h tchar.h excpt.h crtdbg.h ddraw.h dsound.h commctrl.h shellapi.h wincon.h; do
+            printf '#pragma once\n#include "windows.h"\n' > "app/jni/compat/$h"
+          done
+
       - name: Generate Gradle Build Files
         run: |
           cat << 'EOF' > settings.gradle
@@ -109,8 +190,8 @@ jobs:
                   externalNativeBuild {
                       cmake {
                           arguments "-DANDROID_STL=c++_shared", "-DCMAKE_BUILD_TYPE=Release"
-                          cFlags "-O3 -ffast-math -DANDROID -DUSE_SDL3"
-                          cppFlags "-O3 -ffast-math -DANDROID -DUSE_SDL3"
+                          cFlags "-O2 -w -fms-extensions -fcommon -DANDROID -DUSE_SDL3"
+                          cppFlags "-O2 -w -std=gnu++14 -fms-extensions -DANDROID -DUSE_SDL3"
                           abiFilters 'arm64-v8a', 'armeabi-v7a'
                       }
                   }
@@ -900,6 +981,7 @@ jobs:
           list(LENGTH DK_INCLUDE_DIRS N_INC)
           message(STATUS "Engine sources: ${N_SRC}, include dirs: ${N_INC}")
           target_include_directories(main PRIVATE
+              compat
               ${DK_INCLUDE_DIRS}
               gl4es/include
               SDL3/include
