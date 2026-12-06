@@ -32,9 +32,11 @@ jobs:
         uses: android-actions/setup-android@v3
         with:
           packages: ''
+          cmdline-tools-version: 'latest'
 
       - name: Install NDK and CMake
         run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
           sdkmanager --install "ndk;26.1.10909125" "cmake;3.22.1" "platforms;android-34" "build-tools;34.0.0"
 
       - name: Download Sources (Daikatana restoration, SDL3, GL4ES)
@@ -75,6 +77,8 @@ jobs:
           import re, os
 
           def rw(p, fn):
+              if not os.path.exists(p):
+                  return False
               with open(p, encoding='latin-1', newline='') as f:
                   s = f.read()
               s2 = fn(s)
@@ -96,6 +100,7 @@ jobs:
           pure = re.compile(r'(virtual[^;{}=]*\))(\s*const)?\s*=\s*NULL\s*;')
           n = 0
           for dp, dn, fn in os.walk(root):
+              if '/.git' in dp: continue
               for f in fn:
                   if f.lower().endswith(('.h', '.hpp', '.cpp')):
                       n += rw(os.path.join(dp, f), lambda s: pure.sub(lambda m: m.group(1) + (m.group(2) or '') + ' = 0;', s))
@@ -302,7 +307,6 @@ jobs:
           #define _CRTDBG_MODE_FILE 1
           #define _CRTDBG_MODE_DEBUG 2
           #define _CRTDBG_FILE_STDERR ((void*)0)
-          /* rejestr / procesy / dyski / pliki: atrapy (Android nic z tego nie uzywa) */
           typedef void *HKEY, *HICON, *HBRUSH, *HCURSOR, *HFONT, *HBITMAP, *HPALETTE;
           typedef unsigned char *LPBYTE, *PBYTE;
           typedef DWORD *LPDWORD;
@@ -364,7 +368,6 @@ jobs:
           static inline long filelength(int fd) { struct stat st; return fstat(fd, &st) == 0 ? (long)st.st_size : -1L; }
           static inline long _filelength(int fd) { return filelength(fd); }
           #ifdef __cplusplus
-          /* spawn.cpp wola dlclose("world.so") - atrapa */
           static inline int dlclose(const char *) { return 0; }
           #endif
           #ifdef __cplusplus
@@ -403,7 +406,6 @@ jobs:
           #define max(a,b) (((a)>(b))?(a):(b))
           #endif
           #endif
-
           EOF
           for h in Windows.h direct.h io.h process.h conio.h winsock.h winsock2.h ws2tcpip.h mmsystem.h shlobj.h tchar.h excpt.h crtdbg.h ddraw.h dsound.h commctrl.h shellapi.h wincon.h dbghelp.h windowsx.h dinput.h objbase.h ole2.h basetsd.h winbase.h wingdi.h winuser.h shlwapi.h psapi.h imm.h; do
             printf '#pragma once\n#include "windows.h"\n' > "app/jni/compat/$h"
@@ -548,7 +550,6 @@ jobs:
                       android:letterSpacing="0.2"
                       android:paddingBottom="16dp"/>
 
-                  <!-- Data Path & Import -->
                   <LinearLayout
                       android:layout_width="match_parent"
                       android:layout_height="wrap_content"
@@ -574,7 +575,6 @@ jobs:
                           android:background="@drawable/dk_button_bg"/>
                   </LinearLayout>
 
-                  <!-- Language & Performance Preset -->
                   <LinearLayout
                       android:layout_width="match_parent"
                       android:layout_height="wrap_content"
@@ -617,7 +617,6 @@ jobs:
                           android:checked="true"/>
                   </LinearLayout>
 
-                  <!-- Command Line Args & CFG Editor -->
                   <LinearLayout
                       android:layout_width="match_parent"
                       android:layout_height="wrap_content"
@@ -676,7 +675,6 @@ jobs:
                           android:background="@drawable/dk_button_bg"/>
                   </LinearLayout>
 
-                  <!-- Launch Button -->
                   <Button
                       android:id="@+id/btnLaunch"
                       android:layout_width="match_parent"
@@ -938,13 +936,13 @@ jobs:
           public class TouchOverlayView extends View {
               private static class VirtualButton {
                   String label;
-                  int sdlKeyCode;
+                  int androidKeyCode;
                   RectF bounds;
                   boolean pressed = false;
 
-                  VirtualButton(String label, int sdlKeyCode, float l, float t, float r, float b) {
+                  VirtualButton(String label, int androidKeyCode, float l, float t, float r, float b) {
                       this.label = label;
-                      this.sdlKeyCode = sdlKeyCode;
+                      this.androidKeyCode = androidKeyCode;
                       this.bounds = new RectF(l, t, r, b);
                   }
               }
@@ -959,15 +957,15 @@ jobs:
               private int lookPointerId = -1;
               private float lastLookX, lastLookY;
 
-              private static final int SDL_SCANCODE_W = KeyEvent.KEYCODE_W;
-              private static final int SDL_SCANCODE_A = KeyEvent.KEYCODE_A;
-              private static final int SDL_SCANCODE_S = KeyEvent.KEYCODE_S;
-              private static final int SDL_SCANCODE_D = KeyEvent.KEYCODE_D;
-              private static final int SDL_SCANCODE_SPACE = KeyEvent.KEYCODE_SPACE;
-              private static final int SDL_SCANCODE_LCTRL = KeyEvent.KEYCODE_CTRL_LEFT;
-              private static final int SDL_SCANCODE_E = KeyEvent.KEYCODE_E;
-              private static final int SDL_SCANCODE_ESCAPE = KeyEvent.KEYCODE_ESCAPE;
-              private static final int SDL_SCANCODE_2 = KeyEvent.KEYCODE_2;
+              private static final int KEY_W = KeyEvent.KEYCODE_W;
+              private static final int KEY_A = KeyEvent.KEYCODE_A;
+              private static final int KEY_S = KeyEvent.KEYCODE_S;
+              private static final int KEY_D = KeyEvent.KEYCODE_D;
+              private static final int KEY_SPACE = KeyEvent.KEYCODE_SPACE;
+              private static final int KEY_LCTRL = KeyEvent.KEYCODE_CTRL_LEFT;
+              private static final int KEY_E = KeyEvent.KEYCODE_E;
+              private static final int KEY_ESCAPE = KeyEvent.KEYCODE_ESCAPE;
+              private static final int KEY_2 = KeyEvent.KEYCODE_2;
 
               public TouchOverlayView(Context context) {
                   super(context);
@@ -988,12 +986,12 @@ jobs:
                   float btnSize = h * 0.13f;
                   float pad = 25f;
 
-                  buttons.add(new VirtualButton("ESC", SDL_SCANCODE_ESCAPE, pad, pad, pad + btnSize, pad + btnSize * 0.7f));
-                  buttons.add(new VirtualButton("USE", SDL_SCANCODE_E, w - pad - btnSize * 2.2f, pad, w - pad - btnSize * 1.2f, pad + btnSize * 0.7f));
-                  buttons.add(new VirtualButton("WEP+", SDL_SCANCODE_2, w - pad - btnSize, pad, w - pad, pad + btnSize * 0.7f));
+                  buttons.add(new VirtualButton("ESC", KEY_ESCAPE, pad, pad, pad + btnSize, pad + btnSize * 0.7f));
+                  buttons.add(new VirtualButton("USE", KEY_E, w - pad - btnSize * 2.2f, pad, w - pad - btnSize * 1.2f, pad + btnSize * 0.7f));
+                  buttons.add(new VirtualButton("WEP+", KEY_2, w - pad - btnSize, pad, w - pad, pad + btnSize * 0.7f));
 
-                  buttons.add(new VirtualButton("FIRE", SDL_SCANCODE_LCTRL, w - pad - btnSize * 1.4f, h - pad - btnSize * 1.4f, w - pad, h - pad));
-                  buttons.add(new VirtualButton("JUMP", SDL_SCANCODE_SPACE, w - pad - btnSize * 2.6f, h - pad - btnSize * 1.1f, w - pad - btnSize * 1.6f, h - pad));
+                  buttons.add(new VirtualButton("FIRE", KEY_LCTRL, w - pad - btnSize * 1.4f, h - pad - btnSize * 1.4f, w - pad, h - pad));
+                  buttons.add(new VirtualButton("JUMP", KEY_SPACE, w - pad - btnSize * 2.6f, h - pad - btnSize * 1.1f, w - pad - btnSize * 1.6f, h - pad));
               }
 
               @Override
@@ -1030,7 +1028,7 @@ jobs:
                           for (VirtualButton btn : buttons) {
                               if (btn.bounds.contains(x, y)) {
                                   btn.pressed = true;
-                                  SDLActivity.onNativeKeyDown(btn.sdlKeyCode);
+                                  SDLActivity.onNativeKeyDown(btn.androidKeyCode);
                                   hitButton = true;
                               }
                           }
@@ -1079,7 +1077,7 @@ jobs:
                           for (VirtualButton btn : buttons) {
                               if (btn.pressed && (btn.bounds.contains(x, y) || action == MotionEvent.ACTION_CANCEL)) {
                                   btn.pressed = false;
-                                  SDLActivity.onNativeKeyUp(btn.sdlKeyCode);
+                                  SDLActivity.onNativeKeyUp(btn.androidKeyCode);
                               }
                           }
                           break;
@@ -1090,15 +1088,15 @@ jobs:
 
               private void updateMoveKeys(float dx, float dy) {
                   float threshold = 35f;
-                  sendKey(SDL_SCANCODE_W, dy < -threshold);
-                  sendKey(SDL_SCANCODE_S, dy > threshold);
-                  sendKey(SDL_SCANCODE_A, dx < -threshold);
-                  sendKey(SDL_SCANCODE_D, dx > threshold);
+                  sendKey(KEY_W, dy < -threshold);
+                  sendKey(KEY_S, dy > threshold);
+                  sendKey(KEY_A, dx < -threshold);
+                  sendKey(KEY_D, dx > threshold);
               }
 
-              private void sendKey(int scancode, boolean down) {
-                  if (down) SDLActivity.onNativeKeyDown(scancode);
-                  else SDLActivity.onNativeKeyUp(scancode);
+              private void sendKey(int keycode, boolean down) {
+                  if (down) SDLActivity.onNativeKeyDown(keycode);
+                  else SDLActivity.onNativeKeyUp(keycode);
               }
           }
           EOF
@@ -1159,7 +1157,7 @@ jobs:
                   String lang = getIntent().getStringExtra("LANGUAGE");
                   String customArgs = getIntent().getStringExtra("CMD_ARGS");
 
-                  if (baseDir != null) {
+                  if (baseDir != null && !baseDir.isEmpty()) {
                       args.add("+set");
                       args.add("basedir");
                       args.add(baseDir);
@@ -1209,9 +1207,8 @@ jobs:
           </manifest>
           EOF
 
-          # Funkcje z oryginalnego CMakeLists projektu (parser plikow .dsp = prawdziwa lista zrodel)
           python3 - << 'PYEOF'
-          import re
+          import re, os
           t = open('deps/daikatana/CMakeLists.txt', encoding='latin-1').read().replace('\r\n', '\n')
           out = []
           for fn in ('dk_collect_dsp_sources', 'dk_target_include_dirs'):
@@ -1220,13 +1217,10 @@ jobs:
                   raise SystemExit('function not found: ' + fn)
               out.append(m.group(0))
           txt = '\n\n'.join(out) + '\n'
-          # brakujacy plik z .dsp ma byc ostrzezeniem, nie bledem krytycznym
           txt = txt.replace('message(FATAL_ERROR "DSP source does not exist', 'message(WARNING "DSP source does not exist')
           open('app/jni/dsp.cmake', 'w').write(txt)
           print('dsp.cmake written')
 
-          # Linux rozroznia wielkosc liter: popraw sciezki SOURCE= w plikach .dsp na prawdziwe nazwy plikow
-          import os
           root = 'deps/daikatana'
           lower = {}
           for dp, dn, fn in os.walk(root):
@@ -1265,7 +1259,6 @@ jobs:
                       with open(p, 'w', encoding='latin-1', newline='') as fh:
                           fh.write('\n'.join(lines))
           print('dsp paths case-fixed:', fixed, 'still missing:', missing)
-
           PYEOF
 
           cat << 'EOF' > app/jni/CMakeLists.txt
@@ -1277,7 +1270,6 @@ jobs:
           set(SDL_STATIC OFF CACHE BOOL "" FORCE)
           add_subdirectory(SDL3)
 
-          # SDL3_net (wymagane przez udpclient.cpp, net_sdl3.cpp, GOA)
           file(GLOB SDLNET_SOURCES "SDL3_net/src/*.c")
           add_library(SDL3_net SHARED ${SDLNET_SOURCES})
           target_include_directories(SDL3_net PUBLIC SDL3_net/include PRIVATE SDL3_net/src SDL3/include)
@@ -1290,7 +1282,6 @@ jobs:
           target_compile_definitions(gl4es PRIVATE NOX11 NO_GBM NO_INIT_CONSTRUCTOR DEFAULT_ES=2)
           target_link_libraries(gl4es GLESv2 log m dl)
 
-          # --- Daikatana: zrodla biora sie z plikow .dsp (tak jak w CMakeLists projektu) ---
           set(DK_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/daikatana")
           set(DK_USER "${DK_ROOT}/user")
           set(DK_BASE "${DK_ROOT}/base")
@@ -1332,7 +1323,6 @@ jobs:
                   $<$<COMPILE_LANGUAGE:CXX>:-std=gnu++14>
                   -include ${CMAKE_CURRENT_SOURCE_DIR}/compat/windows.h)
               if(NOT TYPE STREQUAL "STATIC")
-                  # biblioteki z Windows maja nierozwiazane symbole - na razie nie blokuj linkowania
                   target_link_options(${NAME} PRIVATE -Wl,-z,undefs -Wl,--allow-multiple-definition)
               endif()
           endfunction()
@@ -1350,7 +1340,6 @@ jobs:
           dk_android_target(weapons SHARED "${DK_ROOT}/dlls/weapons/Weapons.dsp")
           target_link_libraries(weapons PRIVATE world IonCommon log m dl)
 
-          # silnik (biblioteka "main" ladowana przez SDLActivity); bez plikow win32/
           dk_android_target(main SHARED "${DK_ROOT}/base/daikatana.dsp")
           target_link_libraries(main PRIVATE IonCommon SDL3::SDL3 SDL3_net gl4es GLESv2 log android m z dl)
           EOF
@@ -1361,8 +1350,6 @@ jobs:
         run: |
           cat << 'PYEOF' > fix_forscope.py
           #!/usr/bin/env python3
-          # Auto-fix MSVC6 "for-scope leak": variable declared in for(...) but used after the loop.
-          # Clang reports it as "use of undeclared identifier 'x'". We hoist the declaration out of the for.
           import os, re, subprocess
 
           SRC_ROOT = "deps/daikatana"
@@ -1382,7 +1369,6 @@ jobs:
               return "%sconst %s& %s%s" % (ws, typ, name, (" " + dflt) if dflt else "")
 
           def patch_lines_for(name, n, typ):
-              """const-ify the n-th parameter (of type typ&) of every declaration/definition of name(...) in the source tree."""
               cnt = 0
               call = re.compile(r"\b" + re.escape(name) + r"\s*\(([^()]*)\)")
               for dp, dn, fn in os.walk(SRC_ROOT):
@@ -1481,10 +1467,7 @@ jobs:
                       f.write("\n".join(lines))
               return changed
 
-
-          PTRDECL = None
           def ptr_patch(name, n, typ):
-              """const-ify n-th param of function-pointer members declared as (*name)(...)"""
               cnt = 0
               rx = re.compile(r"\(\s*\*\s*" + re.escape(name) + r"\s*\)\s*\(([^()]*)\)")
               for dp, dn, fn in os.walk(SRC_ROOT):
@@ -1532,7 +1515,6 @@ jobs:
               return c
 
           def callee_at(path, line, col):
-              """find (callee name, arg index) of the call whose argument list contains line:col"""
               try:
                   L = open(path, encoding="latin-1").read().split("\n")
               except OSError:
@@ -1581,10 +1563,9 @@ jobs:
                   if not a:
                       continue
                   lhs, rhs = a.group(1), a.group(2)
-                  # message prints target type first, then source type
-                  if not lconst:      # target non-const, source const -> const-ify the pointer type
+                  if not lconst:
                       fixed += const_name(lhs, n, typ)
-                  else:               # target const, source non-const -> const-ify the function
+                  else:
                       fixed += const_name(rhs, n, typ)
               return fixed
 
@@ -1653,9 +1634,9 @@ jobs:
               print(e)
           PYEOF
           python3 fix_forscope.py 2>&1 | tee fix-summary.log
-          # patch do wlasnego forka zrodel (do pobrania z artefaktow)
           git -C deps/daikatana diff > forscope.patch || true
           git -C deps/daikatana diff --stat | tail -30 || true
+          rm -rf build-fix
 
       - name: Build Android APK
         run: |
