@@ -68,6 +68,7 @@ jobs:
 
       - name: Diagnostics - show failing headers
         run: |
+          echo "=== dk_buffer.h 170-190 ==="; sed -n '170,190p' deps/daikatana/user/dk_buffer.h | cut -c1-160
           for f in user/dk_array.h user/dk_point.h; do
             echo "=== $f ==="
             for r in 255,265 570,576 600,607 45,58 154,160; do
@@ -140,6 +141,21 @@ jobs:
           #define _strupr(s) do{for(char*_p=(s);*_p;++_p)*_p=(char)toupper((unsigned char)*_p);}while(0)
           #define _mkdir(p) mkdir((p),0755)
           #define Sleep(ms) usleep((ms)*1000)
+          #ifdef __cplusplus
+          #include <algorithm>
+          #include <functional>
+          #include <string>
+          #include <vector>
+          #include <map>
+          #include <memory>
+          #include <limits>
+          #endif
+          #ifndef min
+          #define min(a,b) (((a)<(b))?(a):(b))
+          #endif
+          #ifndef max
+          #define max(a,b) (((a)>(b))?(a):(b))
+          #endif
           #endif
 
           EOF
@@ -190,8 +206,8 @@ jobs:
                   externalNativeBuild {
                       cmake {
                           arguments "-DANDROID_STL=c++_shared", "-DCMAKE_BUILD_TYPE=Release"
-                          cFlags "-O2 -w -fms-extensions -fcommon -DANDROID -DUSE_SDL3"
-                          cppFlags "-O2 -w -std=gnu++14 -fms-extensions -DANDROID -DUSE_SDL3"
+                          cFlags "-O2 -DANDROID -DUSE_SDL3"
+                          cppFlags "-O2 -DANDROID -DUSE_SDL3"
                           abiFilters 'arm64-v8a', 'armeabi-v7a'
                       }
                   }
@@ -993,6 +1009,12 @@ jobs:
               stricmp=strcasecmp
               _stricmp=strcasecmp
               strnicmp=strncasecmp
+          )
+          target_compile_options(main PRIVATE
+              -w -fms-extensions -fms-compatibility -fms-compatibility-version=19.29
+              -U_MSC_VER -U_MSC_FULL_VER -U_MSC_BUILD -fcommon
+              $<$<COMPILE_LANGUAGE:CXX>:-std=gnu++14>
+              -include ${CMAKE_CURRENT_SOURCE_DIR}/compat/windows.h
           )
           target_link_libraries(main SDL3::SDL3 gl4es GLESv2 log android m z dl)
           EOF
